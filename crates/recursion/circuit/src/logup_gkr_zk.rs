@@ -37,7 +37,8 @@ type Sym<C> = SymbolicExt<<C as zkm_recursion_compiler::ir::Config>::F, <C as zk
 pub struct ZkCellClaimVariable<C: zkm_recursion_compiler::ir::Config> {
     pub value: Ext<C::F, C::EF>,
     pub cells: Vec<(usize, Ext<C::F, C::EF>)>,
-    pub mask: Option<(usize, Ext<C::F, C::EF>, Vec<Ext<C::F, C::EF>>)>,
+    /// `(offset, degree, ρ, point)`: the degree is explicit (GKR uses [`GKR_MASK_DEGREE`], zerocheck 4).
+    pub mask: Option<(usize, usize, Ext<C::F, C::EF>, Vec<Ext<C::F, C::EF>>)>,
 }
 
 /// `CellAffine` of the host, over unexpanded extension cells.
@@ -192,7 +193,7 @@ where
         let kappa = kappa.scaled(Sym::<C>::from(C::EF::from(inv_2m)));
         let value: Ext<C::F, C::EF> = builder.eval(residue - kappa.constant);
         let claim_cells = kappa.cells.iter().map(|&(o, w)| (o, builder.eval(w))).collect();
-        claims.push(ZkCellClaimVariable { value, cells: claim_cells, mask: Some((cells.sumcheck, rho, reduced.clone())) });
+        claims.push(ZkCellClaimVariable { value, cells: claim_cells, mask: Some((cells.sumcheck, GKR_MASK_DEGREE, rho, reduced.clone())) });
 
         for v in [round.numerator_0, round.numerator_1, round.denominator_0, round.denominator_1] {
             observe_ext_element::<C, FC>(builder, challenger, v);
@@ -357,15 +358,15 @@ where
 /// for tests: `ef_cell_weights` per cell, then `mask_claim_weights`.
 pub fn expand_claim_host<F, EF>(
     cells: &[(usize, EF)],
-    mask: Option<(usize, EF, &[EF])>,
+    mask: Option<(usize, usize, EF, &[EF])>,
 ) -> Vec<(usize, EF)>
 where
     F: Field,
     EF: p3_field::ExtensionField<F>,
 {
     let mut out: Vec<(usize, EF)> = cells.iter().flat_map(|&(o, w)| zkm_pcs::zk_mask::ef_cell_weights::<F, EF>(o, w)).collect();
-    if let Some((offset, rho, point)) = mask {
-        out.extend(zkm_pcs::zk_mask::mask_claim_weights::<F, EF>(offset, GKR_MASK_DEGREE, point, rho));
+    if let Some((offset, degree, rho, point)) = mask {
+        out.extend(zkm_pcs::zk_mask::mask_claim_weights::<F, EF>(offset, degree, point, rho));
     }
     out
 }
