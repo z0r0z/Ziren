@@ -12,6 +12,7 @@ pub mod shape_signature;
 mod vkey_proof;
 mod witness;
 pub mod wrap;
+pub mod zk_rec;
 
 pub(crate) use complete::*;
 pub use compress::*;
