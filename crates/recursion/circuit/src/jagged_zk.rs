@@ -54,6 +54,10 @@ fn log2ceil(n: usize) -> usize {
     n.max(1).next_power_of_two().trailing_zeros() as usize
 }
 
+fn sx<C: CircuitConfig>(e: Ext<C::F, C::EF>) -> Sym<C> {
+    e.into()
+}
+
 fn ev<C: CircuitConfig>(builder: &mut Builder<C>, e: Sym<C>) -> Sym<C> {
     let x: Ext<C::F, C::EF> = builder.eval(e);
     x.into()
@@ -76,7 +80,7 @@ fn partial_lagrange<C: CircuitConfig>(builder: &mut Builder<C>, point: &[Sym<C>]
 
 /// The host's round-message coefficients from the evaluations at 0, 1, 2 (`observe_round_poly_evals`).
 fn round_coeffs<C: CircuitConfig>(p: [Sym<C>; 3]) -> [Sym<C>; 3] {
-    let half = Sym::<C>::from(C::EF::from(C::F::TWO.inverse()));
+    let half = Sym::<C>::from(C::F::TWO.inverse());
     let [p0, p1, p2] = p;
     let c0 = p0;
     let c1 = -((p0 + p0 + p0) * half) + p1 + p1 - p2 * half;
@@ -88,7 +92,7 @@ fn round_coeffs<C: CircuitConfig>(p: [Sym<C>; 3]) -> [Sym<C>; 3] {
 fn round_eval<C: CircuitConfig>(p: [Sym<C>; 3], x: Sym<C>) -> Sym<C> {
     let one = Sym::<C>::ONE;
     let two = one + one;
-    let half = Sym::<C>::from(C::EF::from(C::F::TWO.inverse()));
+    let half = Sym::<C>::from(C::F::TWO.inverse());
     let xm1 = x - one;
     let xm2 = x - two;
     p[0] * xm1 * xm2 * half - p[1] * x * xm2 + p[2] * x * xm1 * half
@@ -238,8 +242,8 @@ where
     let mut k = 0;
     for (yc, oc) in y_per_chip.iter().zip(opened_main) {
         for (y, o) in yc.iter().zip(oc) {
-            sy = ev(builder, sy + w[k] * Sym::<C>::from(*y));
-            so = ev(builder, so + w[k] * Sym::<C>::from(*o));
+            sy = ev(builder, sy + w[k] * sx::<C>(*y));
+            so = ev(builder, so + w[k] * sx::<C>(*o));
             k += 1;
         }
     }

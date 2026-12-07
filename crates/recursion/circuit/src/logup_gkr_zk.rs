@@ -114,7 +114,7 @@ where
 {
     assert!(!machine_has_pv_buses, "the zk LogUp-GKR circuit supports machines without public-value buses");
     let dim = layout.dim;
-    let i_vars = num_interaction_variables(chips);
+    let i_vars = num_interaction_variables::<SC, A>(chips);
     assert!(i_vars > 0, "the zk LogUp-GKR needs an interaction variable");
     assert_eq!(
         layout.gkr.iter().map(|r| r.variables).collect::<Vec<_>>(),
@@ -190,7 +190,7 @@ where
         let inv_2m: C::F = C::F::TWO.exp_u64(m as u64).inverse();
         let mut kappa = offset_n.scaled(lam);
         kappa.add(&offset_d);
-        let kappa = kappa.scaled(Sym::<C>::from(C::EF::from(inv_2m)));
+        let kappa = kappa.scaled(Sym::<C>::from(inv_2m));
         let value: Ext<C::F, C::EF> = builder.eval(residue - kappa.constant);
         let claim_cells = kappa.cells.iter().map(|&(o, w)| (o, builder.eval(w))).collect();
         claims.push(ZkCellClaimVariable { value, cells: claim_cells, mask: Some((cells.sumcheck, GKR_MASK_DEGREE, rho, reduced.clone())) });
