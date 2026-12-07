@@ -34,6 +34,7 @@ type Sym<C> = SymbolicExt<<C as zkm_recursion_compiler::ir::Config>::F, <C as zk
 
 /// One claim on the zk mask region: `Σ_{(o, w) ∈ cells} Σ_l (w·e_l)·cell[o + l] + ρ·g(point) = value`, with `g` the
 /// degree-[`GKR_MASK_DEGREE`] Libra mask whose cells start at the mask offset.
+#[derive(Clone)]
 pub struct ZkCellClaimVariable<C: zkm_recursion_compiler::ir::Config> {
     pub value: Ext<C::F, C::EF>,
     pub cells: Vec<(usize, Ext<C::F, C::EF>)>,
