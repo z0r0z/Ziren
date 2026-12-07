@@ -15,7 +15,9 @@ pub mod runtime;
 pub mod shape;
 pub mod stark;
 #[cfg(all(test, feature = "zk"))]
-mod zk_tests;
+mod zk_tests_keccak;
+#[cfg(all(test, feature = "zk"))]
+mod zk_tests_p2;
 #[cfg(feature = "sys")]
 pub mod sys;
 

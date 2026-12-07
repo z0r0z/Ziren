@@ -327,6 +327,10 @@ pub enum WhirProfile {
     /// [`crate::whir::zk`] under [`crate::whir::zk::zk_compact_whir_config`].
     #[cfg(feature = "zk")]
     ZkCompactShrink,
+    /// The zero-knowledge Poseidon2-KoalaBear ring ([`crate::zk_p2`]): the
+    /// zk compact schedule over the inner ring's Merkle trees and transcript.
+    #[cfg(feature = "zk")]
+    ZkPoseidon2,
 }
 
 impl WhirProfile {
@@ -345,7 +349,7 @@ impl WhirProfile {
     pub const fn is_zk(self) -> bool {
         #[cfg(feature = "zk")]
         {
-            matches!(self, Self::ZkCompactShrink)
+            matches!(self, Self::ZkCompactShrink | Self::ZkPoseidon2)
         }
         #[cfg(not(feature = "zk"))]
         {
@@ -365,6 +369,8 @@ pub fn whir_config_for_profile(profile: WhirProfile, lsh: usize) -> WhirConfig {
         WhirProfile::CompactShrink => super::compact_params::compact_whir_config(lsh),
         #[cfg(feature = "zk")]
         WhirProfile::ZkCompactShrink => super::zk::zk_compact_whir_config(lsh),
+        #[cfg(feature = "zk")]
+        WhirProfile::ZkPoseidon2 => super::zk::zk_compact_whir_config(lsh),
     }
 }
 
