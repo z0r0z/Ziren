@@ -3,7 +3,11 @@
 //! every mutated proof field and of AIR violations on the last real rows,
 //! acceptance of the (constraint-violating) random rows, and the
 //! linear-leakage test under fixed challenges (feature `zk-test-hooks`).
-//! Run in release mode.
+//! The dishonest-prover tests and the leakage test under the real transcript
+//! are in `zk_tests_hooked.rs`.  The feature `zk-test-hooks` builds only
+//! with `ZKM_ZK_TEST_HOOKS=1` set; run in release mode on one thread:
+//! `ZKM_ZK_TEST_HOOKS=1 cargo test --release -p zkm-recursion-core
+//! --features zk-test-hooks --lib -- zk_tests --test-threads 1`.
 
 use std::iter::once;
 use std::sync::Arc;
@@ -198,6 +202,7 @@ fn zk_shard_rejects_every_mutation() {
             let c = p.opened_values.chips.iter_mut().find(|c| !c.preprocessed.local.is_empty()).unwrap();
             c.preprocessed.local[0] += one
         })),
+        ("GKR grinding witness", edit(&|p| p.logup_gkr_proof.witness += F::ONE)),
         ("GKR output", edit(&|p| p.logup_gkr_proof.circuit_output.numerator[0] += one)),
         ("GKR output denominator", edit(&|p| p.logup_gkr_proof.circuit_output.denominator[1] += one)),
         ("GKR first round value", edit(&|p| p.logup_gkr_proof.round_proofs[0].numerator_0 += one)),
