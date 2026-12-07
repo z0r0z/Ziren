@@ -13,6 +13,7 @@ mod vkey_proof;
 mod witness;
 pub mod wrap;
 pub mod zk_rec;
+pub mod zk_rec_input;
 
 pub(crate) use complete::*;
 pub use compress::*;

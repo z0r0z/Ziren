@@ -117,6 +117,48 @@ pub fn verify_wrap_jagged<C, SC, A>(
     );
 }
 
+/// The wrap over a child whose key is fixed when the program is built (the
+/// "zk inside, plain outside" step 5 over the step-4 program): the child's
+/// key digest must equal `fixed_vk_digest`, so no recursion-key Merkle proof
+/// is read and the child's `vk_root` is the statement's recursion root,
+/// passed through as committed (the on-chain export pins it).
+pub fn verify_wrap_jagged_fixed_vk<C, SC, A>(
+    builder: &mut Builder<C>,
+    input: ZKMWrapWitnessVariable<C, SC>,
+    machine: &zkm_pcs::StarkMachine<SC, A>,
+    max_log_row_count: usize,
+    output_digest_kind: PublicValuesOutputDigest,
+    fixed_vk_digest: [p3_koala_bear::KoalaBear; DIGEST_SIZE],
+) where
+    SC: KoalaBearFriParametersVariable<
+            C,
+            DigestVariable = [Felt<p3_koala_bear::KoalaBear>; 8],
+            Val = InnerVal,
+        > + FieldHasherVariable<C, DigestVariable = [Felt<p3_koala_bear::KoalaBear>; 8]>
+        + crate::hash::FieldHasher<p3_koala_bear::KoalaBear>,
+    SC::FriChallengerVariable: crate::challenger::FieldChallengerVariable<C, C::Bit>,
+    C: CircuitConfig<F = InnerVal, EF = InnerChallenge>,
+    A: MachineAir<SC::Val>
+        + for<'b> p3_air::Air<crate::constraint_folder::ShardConstraintFolder<'b, C>>,
+{
+    let ZKMWrapWitnessVariable { vks_and_proofs, chip_heights_per_input, vk_merkle_data: _ } = input;
+    let [(vk_legacy, proof_tuple)] = vks_and_proofs.try_into().ok().unwrap();
+    let hash = vk_legacy.hash(builder);
+    for (h, e) in hash.iter().zip(fixed_vk_digest) {
+        builder.assert_felt_eq(*h, e);
+    }
+    verify_wrap_jagged_core::<C, SC, A>(
+        builder,
+        vk_legacy,
+        proof_tuple,
+        chip_heights_per_input,
+        machine,
+        max_log_row_count,
+        output_digest_kind,
+        None,
+    );
+}
+
 /// The merkle-free shard-verify core, generic over the challenger +
 /// Bit + vk-digest type. The recursion layer reaches it via
 /// `verify_wrap_jagged` (which prepends the vk-merkle bind); the gnark OUTER
