@@ -62,51 +62,82 @@ impl Default for ZkPoseidon2Challenger {
     }
 }
 
+fn tlog() -> bool {
+    std::env::var_os("ZK_TLOG").is_some()
+}
+
+// Every observation and sample goes through one base element at a time, in
+// the order the duplex sponge takes them (its array, hash and cap
+// observations are element by element; its extension sample is its base
+// samples in coordinate order; its bit sample masks one base sample), so
+// that `ZK_TLOG` can log each: `TLOG O <felt>` per absorbed element and
+// `TLOG W <felt>` per squeezed one, both as canonical u32 hex.
 impl CanObserve<Val> for ZkPoseidon2Challenger {
     fn observe(&mut self, value: Val) {
+        if tlog() {
+            eprintln!("TLOG O {:08x}", value.as_canonical_u32());
+        }
         self.0.observe(value);
     }
 }
 
 impl<const N: usize> CanObserve<[Val; N]> for ZkPoseidon2Challenger {
     fn observe(&mut self, values: [Val; N]) {
-        self.0.observe(values);
+        for value in values {
+            self.observe(value);
+        }
     }
 }
 
 impl<const N: usize> CanObserve<Hash<Val, Val, N>> for ZkPoseidon2Challenger {
     fn observe(&mut self, value: Hash<Val, Val, N>) {
-        self.0.observe(value);
+        for v in value {
+            self.observe(v);
+        }
     }
 }
 
 impl<const N: usize> CanObserve<&MerkleCap<Val, [Val; N]>> for ZkPoseidon2Challenger {
     fn observe(&mut self, cap: &MerkleCap<Val, [Val; N]>) {
-        self.0.observe(cap);
+        for root in cap.roots() {
+            for v in root {
+                self.observe(*v);
+            }
+        }
     }
 }
 
 impl<const N: usize> CanObserve<MerkleCap<Val, [Val; N]>> for ZkPoseidon2Challenger {
     fn observe(&mut self, cap: MerkleCap<Val, [Val; N]>) {
-        self.0.observe(cap);
+        self.observe(&cap);
     }
 }
 
 impl CanSample<Val> for ZkPoseidon2Challenger {
     fn sample(&mut self) -> Val {
-        CanSample::<Val>::sample(&mut self.0)
+        let v = CanSample::<Val>::sample(&mut self.0);
+        if tlog() {
+            eprintln!("TLOG W {:08x}", v.as_canonical_u32());
+        }
+        v
     }
 }
 
 impl CanSample<Challenge> for ZkPoseidon2Challenger {
     fn sample(&mut self) -> Challenge {
-        CanSample::<Challenge>::sample(&mut self.0)
+        <Challenge as p3_field::BasedVectorSpace<Val>>::from_basis_coefficients_fn(|_| {
+            CanSample::<Val>::sample(self)
+        })
     }
 }
 
 impl CanSampleBits<usize> for ZkPoseidon2Challenger {
+    /// The duplex sponge's bit sample: the low `bits` of one base sample.
     fn sample_bits(&mut self, bits: usize) -> usize {
-        self.0.sample_bits(bits)
+        assert!(bits < (usize::BITS as usize));
+        assert!((1u64 << bits) < u64::from(Val::ORDER_U32));
+        let v: Val = CanSample::<Val>::sample(self);
+        (v.as_canonical_u32() as usize) & ((1 << bits) - 1)
     }
 }
 
@@ -117,14 +148,17 @@ impl GrindingChallenger for ZkPoseidon2Challenger {
         if bits == 0 {
             return <Val as p3_field::PrimeCharacteristicRing>::ZERO;
         }
-        self.0.grind(bits)
+        let witness = self.0.clone().grind(bits);
+        assert!(self.check_witness(bits, witness));
+        witness
     }
 
     fn check_witness(&mut self, bits: usize, witness: Val) -> bool {
         if bits == 0 {
             return true;
         }
-        self.0.check_witness(bits, witness)
+        self.observe(witness);
+        self.sample_bits(bits) == 0
     }
 }
 
