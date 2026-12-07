@@ -47,6 +47,10 @@ eyre = "0.6.12"
 test-artifacts = { workspace = true }
 serial_test = "3.1.1"
 
+[[example]]
+name = "zk_p2_whir_circuit"
+required-features = ["zk-circuit"]
+
 [[bin]]
 name = "soundcalc_params"
 path = "scripts/soundcalc_params.rs"
@@ -104,6 +108,8 @@ compact-shrink = ["zkm-pcs/compact-shrink"]
 # The zero-knowledge compact shrink (`shrink::zk`); off by default.
 zk = ["compact-shrink", "zkm-pcs/zk"]
 zk-test-hooks = ["zk", "zkm-pcs/zk-test-hooks"]
+# The recursion circuit's hiding WHIR replay on a real proof (`zk_p2_whir_circuit`).
+zk-circuit = ["zk", "zkm-recursion-circuit/zk"]
 default = ["native-gnark"]
 native-gnark = ["zkm-recursion-gnark-ffi/native"]
 debug = ["zkm-core-machine/debug"]
