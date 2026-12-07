@@ -51,6 +51,8 @@ pub(crate) mod utils;
 pub mod whir_circuit;
 #[cfg(feature = "zk")]
 pub mod zk_whir_circuit;
+#[cfg(feature = "zk")]
+pub mod zk_whir_replay;
 pub mod witness;
 pub mod zerocheck;
 
