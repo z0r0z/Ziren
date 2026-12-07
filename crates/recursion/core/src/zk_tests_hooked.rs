@@ -534,18 +534,8 @@ fn zk_rejects_other_prover_edits() {
     }
 
     // Single bit flips over the serialized proof.  An accepted flip is benign
-    // only when it decodes to the same proof (the bundle compared decoded).
-    let canonical = |p: &MachineProof<SC>| -> Vec<u8> {
-        let mut p = p.clone();
-        for s in &mut p.shard_proofs {
-            if let EvaluationProof::Bytes(b) = &mut s.jagged_shard_proof.evaluation_proof {
-                if let Some(x) = Bundle::from_bytes(b) {
-                    *b = x.to_bytes();
-                }
-            }
-        }
-        bincode::serialize(&p).unwrap()
-    };
+    // only when it leaves the proof's normal form (`normal_form`) unchanged.
+    let canonical = normal_form;
     let bytes = bincode::serialize(&proof).unwrap();
     let reference = canonical(&proof);
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xf11b);
@@ -564,11 +554,12 @@ fn zk_rejects_other_prover_edits() {
             Err(e) => panicked.push((at, bit, panic_text(e))),
             Ok(Err(_)) => rejected += 1,
             Ok(Ok(())) => {
-                // Accepted: only an encoding that decodes to the same proof
-                // is benign.
+                // Accepted: benign only in a field no zk check reads.
                 assert!(
                     canonical(&p) == reference,
-                    "FORGERY ACCEPTED: bit {bit} of byte {at} flipped to a different accepted proof"
+                    "FORGERY ACCEPTED: bit {bit} of byte {at} flipped to a different accepted proof \
+                     (bundle parts that differ: {:?})",
+                    bundle_parts_that_differ(&p, &proof, true)
                 );
                 same += 1;
             }
@@ -576,9 +567,50 @@ fn zk_rejects_other_prover_edits() {
     }
     eprintln!(
         "{flips} bit flips over {} bytes: {unparsed} do not parse, {rejected} rejected, {same} \
-         accepted as the same proof, {} verifier panics {panicked:?}",
+         accepted in unread fields, {} verifier panics {panicked:?}",
         bytes.len(),
         panicked.len()
+    );
+
+    // Flips in the bundle's last 1200 bytes (the jagged-eval proof, the
+    // packing and the commit's chip shapes), where a whole-proof flip was
+    // once accepted: every accepted one must leave the normal form alone.
+    let tail_len = match &proof.shard_proofs[0].jagged_shard_proof.evaluation_proof {
+        EvaluationProof::Bytes(b) => b.len(),
+        _ => panic!("the zk ring opens to bytes"),
+    };
+    let start = tail_len.saturating_sub(1200);
+    let (mut t_unparsed, mut t_rejected, mut landed) = (0usize, 0usize, BTreeMap::<String, usize>::new());
+    let tail_flips = 240;
+    for _ in 0..tail_flips {
+        let at = rng.gen_range(start..tail_len);
+        let bit = rng.gen_range(0..8);
+        let mut p = proof.clone();
+        if let EvaluationProof::Bytes(b) = &mut p.shard_proofs[0].jagged_shard_proof.evaluation_proof {
+            b[at] ^= 1 << bit;
+            if Bundle::from_bytes(b).is_none() {
+                t_unparsed += 1;
+            }
+        }
+        match catch_unwind(AssertUnwindSafe(|| verify(&prover, &vk, &p))) {
+            Err(e) => panicked.push((at, bit, panic_text(e))),
+            Ok(Err(_)) => t_rejected += 1,
+            Ok(Ok(())) => {
+                assert!(
+                    canonical(&p) == reference,
+                    "FORGERY ACCEPTED: bit {bit} of bundle byte {at} flipped to a different \
+                     accepted proof (bundle parts that differ: {:?})",
+                    bundle_parts_that_differ(&p, &proof, true)
+                );
+                let parts = format!("{:?}", bundle_parts_that_differ(&p, &proof, false));
+                *landed.entry(parts).or_default() += 1;
+            }
+        }
+    }
+    eprintln!(
+        "{tail_flips} bit flips in the bundle's last {} bytes: {t_rejected} rejected ({t_unparsed} \
+         of them do not decode), accepted with the normal form unchanged: {landed:?}",
+        tail_len - start
     );
     assert!(panicked.is_empty(), "the verifier panics on malformed input: {panicked:?}");
 }
@@ -717,6 +749,249 @@ fn replay(
     let (used, len) = replay_progress();
     assert_eq!(used, len, "the replay drew exactly the recorded challenges");
     *proof.shard_proofs.pop().unwrap().jagged_shard_proof
+}
+
+/// The proof with its bundle decoded and re-encoded, and every field the zk
+/// verifier does not read cleared: the openings' `next`, permutation,
+/// quotient, cumulative-sum and log-degree entries, the original-commitment
+/// copies and the row and padding counts (see `zk_fields_the_verifier_reads`),
+/// and, because this harness grinds at zero bits, every proof-of-work
+/// witness.  Two proofs with one normal form make the same claims.
+fn normal_form(p: &MachineProof<SC>) -> Vec<u8> {
+    let mut p = p.clone();
+    for s in &mut p.shard_proofs {
+        s.global_chain_lane = 0;
+        let j = &mut s.jagged_shard_proof;
+        j.logup_gkr_proof.witness = F::ZERO;
+        for c in &mut j.opened_values.chips {
+            c.preprocessed.next.clear();
+            c.main.next.clear();
+            c.permutation.local.clear();
+            c.permutation.next.clear();
+            c.quotient.clear();
+            c.local_cumulative_sum = EF::ZERO;
+            c.log_degree = 0;
+        }
+        j.main_original_commitment = [F::ZERO; 8];
+        j.preprocessed_original_commitment = [F::ZERO; 8];
+        j.row_counts.clear();
+        j.padding_column_counts.clear();
+        j.preprocessed_row_counts.clear();
+        j.padding_row_heights.clear();
+        if let EvaluationProof::Bytes(b) = &mut j.evaluation_proof {
+            if let Some(mut x) = Bundle::from_bytes(b) {
+                x.whir_proof.batch_grinding_witness = F::ZERO;
+                x.whir_proof.whir_proof.folding_pow.iter_mut().for_each(|w| w.0 = F::ZERO);
+                x.whir_proof.whir_proof.final_pow.0 = F::ZERO;
+                // Bundle fields no zk check reads (`zk_bundle_fields_the_verifier_reads`):
+                // the packing's stored dense size (the verifier derives it from
+                // the total), the commit's chip shapes (it takes them from the
+                // key), and the jagged-eval point and final value (the host
+                // computes the jagged evaluation itself; only the point's
+                // length is checked).
+                x.packing.log_dense_size = 0;
+                x.commit.chip_dims.clear();
+                let psp = &mut x.jagged_eval.partial_sumcheck_proof;
+                psp.point_and_eval.0.iter_mut().for_each(|c| *c = EF::ZERO);
+                psp.point_and_eval.1 = EF::ZERO;
+                *b = x.to_bytes();
+            }
+        }
+    }
+    bincode::serialize(&p).unwrap()
+}
+
+/// Which fields of the proof the zk verifier reads: each mutation below
+/// leaves the statement alone; the accepted ones are fields no zk check
+/// reads (proof malleability, not a forgery), and the test fails if a
+/// mutation outside that list is accepted.  The proof-of-work witnesses are
+/// free here only because this harness grinds at zero bits;
+/// `zk_shard_rejects_every_mutation` checks them at the production bits.
+#[test]
+fn zk_fields_the_verifier_reads() {
+    let prover = prover();
+    let program = program();
+    let _g = install(fast());
+    let (vk, proof) = prove(&prover, &program, [3, 9]);
+    verify(&prover, &vk, &proof).expect("honest");
+    let one = EF::ONE;
+    let i = proof.shard_proofs[0]
+        .jagged_shard_proof
+        .opened_values
+        .chips
+        .iter()
+        .position(|c| !c.main.local.is_empty())
+        .unwrap();
+    let edit = |f: &dyn Fn(&mut Shard)| {
+        let mut p = proof.clone();
+        f(&mut p.shard_proofs[0].jagged_shard_proof);
+        p
+    };
+    let unread = [
+        "opening preprocessed.next",
+        "opening main.next",
+        "opening permutation.local",
+        "opening permutation.next",
+        "opening quotient",
+        "opening local_cumulative_sum",
+        "opening log_degree",
+        "main_original_commitment",
+        "preprocessed_original_commitment",
+        "row_counts",
+        "padding_column_counts",
+        "preprocessed_row_counts",
+        "padding_row_heights",
+        "global_chain_lane",
+        "GKR witness (zero-bit grinding)",
+    ];
+    let mut lane = proof.clone();
+    lane.shard_proofs[0].global_chain_lane = 1;
+    let cases: Vec<(&str, MachineProof<SC>)> = vec![
+        ("opening preprocessed.next", edit(&|p| p.opened_values.chips[i].preprocessed.next.push(one))),
+        ("opening main.next", edit(&|p| p.opened_values.chips[i].main.next.push(one))),
+        ("opening permutation.local", edit(&|p| p.opened_values.chips[i].permutation.local.push(one))),
+        ("opening permutation.next", edit(&|p| p.opened_values.chips[i].permutation.next.push(one))),
+        ("opening quotient", edit(&|p| p.opened_values.chips[i].quotient.push(vec![one]))),
+        ("opening local_cumulative_sum", edit(&|p| p.opened_values.chips[i].local_cumulative_sum += one)),
+        ("opening log_degree", edit(&|p| p.opened_values.chips[i].log_degree += 1)),
+        ("main_original_commitment", edit(&|p| p.main_original_commitment[0] += F::ONE)),
+        ("preprocessed_original_commitment", edit(&|p| p.preprocessed_original_commitment[0] += F::ONE)),
+        ("row_counts", edit(&|p| p.row_counts.push(vec![1]))),
+        ("padding_column_counts", edit(&|p| p.padding_column_counts.push(1))),
+        ("preprocessed_row_counts", edit(&|p| p.preprocessed_row_counts.push(F::ONE))),
+        ("padding_row_heights", edit(&|p| p.padding_row_heights.push(vec![F::ONE]))),
+        ("global_pow_witness", edit(&|p| p.global_pow_witness = Some(F::ONE))),
+        ("jagged public values", edit(&|p| p.public_values[0] += F::ONE)),
+        ("global_chain_lane", lane),
+        ("GKR witness (zero-bit grinding)", edit(&|p| p.logup_gkr_proof.witness += F::ONE)),
+    ];
+    let mut accepted = Vec::new();
+    for (what, bad) in &cases {
+        match verify(&prover, &vk, bad) {
+            Ok(()) => {
+                eprintln!("UNREAD (accepted when changed): {what}");
+                accepted.push(*what);
+            }
+            Err(e) => eprintln!("read: {what}: {}", e.chars().take(140).collect::<String>()),
+        }
+    }
+    let unexpected: Vec<_> = accepted.iter().filter(|w| !unread.contains(w)).collect();
+    assert!(unexpected.is_empty(), "accepted mutations of fields a zk check should read: {unexpected:?}");
+    // The normal form clears exactly the unread fields.
+    for (what, bad) in &cases {
+        if accepted.contains(what) {
+            assert!(normal_form(bad) == normal_form(&proof), "{what}: the normal form clears it");
+        }
+    }
+}
+
+/// Which fields of the opening bundle the zk verifier reads (each mutation
+/// is re-encoded and verified).  The accepted ones are fields no zk check
+/// reads (malleability: the statement and every checked value stay put),
+/// the normal form must clear each, and the test fails if a mutation
+/// outside that list is accepted.
+#[test]
+fn zk_bundle_fields_the_verifier_reads() {
+    let prover = prover();
+    let program = program();
+    let _g = install(fast());
+    let (vk, proof) = prove(&prover, &program, [3, 9]);
+    verify(&prover, &vk, &proof).expect("honest");
+    let one = EF::ONE;
+    type Edit = Box<dyn Fn(&mut Bundle)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        ("packing.offsets[0]", Box::new(|b| b.packing.offsets[0] += 1)),
+        ("packing.offsets last", Box::new(|b| *b.packing.offsets.last_mut().unwrap() += 1)),
+        ("packing.offsets pushed", Box::new(|b| b.packing.offsets.push(7))),
+        ("packing.total_values", Box::new(|b| b.packing.total_values += 1)),
+        ("packing.log_dense_size", Box::new(|b| b.packing.log_dense_size += 1)),
+        ("packing.column_counts[0]", Box::new(|b| {
+            if let Some(c) = b.packing.column_counts.first_mut() { *c += 1 } else { b.packing.column_counts.push(1) }
+        })),
+        ("packing.round_counts", Box::new(|b| {
+            if let Some(r) = b.packing.round_counts.last_mut() { r[0].0 += 1 } else { b.packing.round_counts.push(vec![(1, 1)]) }
+        })),
+        ("commit.chip_dims[0]", Box::new(|b| b.commit.chip_dims[0].0 += 1)),
+        ("commit.chip_dims pushed", Box::new(|b| b.commit.chip_dims.push((1, 1)))),
+        ("commit.area", Box::new(|b| b.commit.area += 1)),
+        ("preceding_commits pushed", Box::new(|b| {
+            let c = b.commit.original_commitment.clone();
+            b.preceding_commits.push(c)
+        })),
+        ("jagged_eval claimed_sum", Box::new(move |b| b.jagged_eval.partial_sumcheck_proof.claimed_sum += one)),
+        ("jagged_eval final eval", Box::new(move |b| b.jagged_eval.partial_sumcheck_proof.point_and_eval.1 += one)),
+        ("jagged_eval point", Box::new(move |b| {
+            if let Some(x) = b.jagged_eval.partial_sumcheck_proof.point_and_eval.0.first_mut() { *x += one }
+        })),
+        ("jagged_eval last message", Box::new(move |b| {
+            if let Some(m) = b.jagged_eval.partial_sumcheck_proof.univariate_polys.last_mut() {
+                m.coefficients[0] += one
+            }
+        })),
+        ("y_per_chip last", Box::new(move |b| *b.y_per_chip.last_mut().unwrap().last_mut().unwrap() += one)),
+        ("reduction last eval point", Box::new(move |b| *b.reduction.eval_point.last_mut().unwrap() += one)),
+    ];
+    let unread = [
+        "packing.log_dense_size",
+        "commit.chip_dims[0]",
+        "commit.chip_dims pushed",
+        "jagged_eval final eval",
+        "jagged_eval point",
+    ];
+    let mut accepted = Vec::new();
+    for (what, f) in &cases {
+        let bad = with_bundle(&proof, |b| f(b));
+        match catch_unwind(AssertUnwindSafe(|| verify(&prover, &vk, &bad))) {
+            Err(e) => panic!("{what}: the verifier panics: {}", panic_text(e)),
+            Ok(Ok(())) => {
+                eprintln!("UNREAD (accepted when changed): bundle {what}");
+                accepted.push(*what);
+                assert!(normal_form(&bad) == normal_form(&proof), "bundle {what}: the normal form clears it");
+            }
+            Ok(Err(e)) => eprintln!("read: bundle {what}: {}", e.chars().take(140).collect::<String>()),
+        }
+    }
+    eprintln!("bundle fields accepted when changed: {accepted:?}");
+    let unexpected: Vec<_> = accepted.iter().filter(|w| !unread.contains(w)).collect();
+    assert!(unexpected.is_empty(), "accepted mutations of bundle fields a zk check should read: {unexpected:?}");
+}
+
+/// The parts of shard 0's opening bundle in which `a` and `b` differ, after
+/// the normal form when `normal` (`["outside the bundle"]` when the bundles
+/// agree).
+fn bundle_parts_that_differ(a: &MachineProof<SC>, b: &MachineProof<SC>, normal: bool) -> Vec<&'static str> {
+    let parts = |p: &MachineProof<SC>| -> Option<Vec<(&'static str, Vec<u8>)>> {
+        let p: MachineProof<SC> =
+            if normal { bincode::deserialize(&normal_form(p)).ok()? } else { p.clone() };
+        if let EvaluationProof::Bytes(b) = &p.shard_proofs[0].jagged_shard_proof.evaluation_proof {
+            Bundle::from_bytes(b)?;
+        }
+        let x = bundle_of(&p.shard_proofs[0].jagged_shard_proof);
+        let psp = &x.jagged_eval.partial_sumcheck_proof;
+        Some(vec![
+            ("reduction", bytes_of(&x.reduction)),
+            ("whir_proof", bytes_of(&x.whir_proof)),
+            ("y_per_chip", bytes_of(&x.y_per_chip)),
+            ("commit", bytes_of(&x.commit)),
+            ("packing", bytes_of(&x.packing)),
+            ("jagged_eval claimed_sum", bytes_of(&psp.claimed_sum)),
+            ("jagged_eval univariate_polys", bytes_of(&psp.univariate_polys)),
+            ("jagged_eval point_and_eval", bytes_of(&psp.point_and_eval)),
+            ("preceding_commits", bytes_of(&x.preceding_commits)),
+        ])
+    };
+    match (parts(a), parts(b)) {
+        (Some(pa), Some(pb)) => {
+            let differ: Vec<_> =
+                pa.iter().zip(&pb).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect();
+            if differ.is_empty() {
+                vec!["outside the bundle"]
+            } else {
+                differ
+            }
+        }
+        _ => vec!["a bundle that does not decode"],
+    }
 }
 
 fn bytes_of<T: serde::Serialize>(t: &T) -> Vec<u8> {
@@ -860,4 +1135,113 @@ fn zk_leakage_real_transcript() {
         }
     }
     eprintln!("leakage report: {report:?}");
+}
+
+/// Where single bit flips of the serialized proof land, field by field: bit
+/// 0 and bit 7 at the start, the middle and the end of every field of the
+/// proof, and bit 0 at byte 76577 (a flip the fuzz above once saw accepted:
+/// a field of the openings no zk check reads).  Every accepted flip must
+/// leave the proof's normal form unchanged; the test prints the field of
+/// each flip.
+#[test]
+fn zk_bit_flips_by_field() {
+    let prover = prover();
+    let program = program();
+    let _g = install(fast());
+    let (vk, proof) = prove(&prover, &program, [3, 9]);
+    verify(&prover, &vk, &proof).expect("honest");
+    let s = &proof.shard_proofs[0];
+    let j = &*s.jagged_shard_proof;
+    let g = &j.logup_gkr_proof;
+    let gkr_known = [
+        bytes_of(&g.circuit_output).len(),
+        bytes_of(&g.round_proofs).len(),
+        bytes_of(&g.logup_evaluations).len(),
+        bytes_of(&g.witness).len(),
+    ];
+    let gkr_rest = bytes_of(g).len() - gkr_known.iter().sum::<usize>();
+    let parts: Vec<(&str, usize)> = vec![
+        ("shard_proofs length", 8),
+        ("ShardProof.public_values", bytes_of(&s.public_values).len()),
+        ("jagged.public_values", bytes_of(&j.public_values).len()),
+        ("main_commitment", bytes_of(&j.main_commitment).len()),
+        ("gkr.circuit_output", gkr_known[0]),
+        ("gkr.round_proofs", gkr_known[1]),
+        ("gkr.logup_evaluations", gkr_known[2]),
+        ("gkr.witness", gkr_known[3]),
+        ("gkr (other fields)", gkr_rest),
+        ("zerocheck_proof", bytes_of(&j.zerocheck_proof).len()),
+        ("opened_values", bytes_of(&j.opened_values).len()),
+        ("chip_heights", bytes_of(&j.chip_heights).len()),
+        ("evaluation_proof", bytes_of(&j.evaluation_proof).len()),
+        ("fold_orientation", bytes_of(&j.fold_orientation).len()),
+        ("row_counts", bytes_of(&j.row_counts).len()),
+        ("padding_column_counts", bytes_of(&j.padding_column_counts).len()),
+        ("main_original_commitment", bytes_of(&j.main_original_commitment).len()),
+        ("preprocessed_original_commitment", bytes_of(&j.preprocessed_original_commitment).len()),
+        ("preprocessed_row_counts", bytes_of(&j.preprocessed_row_counts).len()),
+        ("padding_row_heights", bytes_of(&j.padding_row_heights).len()),
+        ("preceding_rounds", bytes_of(&j.preceding_rounds).len()),
+        ("global_pow_witness", bytes_of(&j.global_pow_witness).len()),
+        ("global_chain_lane", bytes_of(&s.global_chain_lane).len()),
+        ("global_proofs", bytes_of(&proof.global_proofs).len()),
+    ];
+    let bytes = bincode::serialize(&proof).unwrap();
+    let total: usize = parts.iter().map(|p| p.1).sum();
+    if total != bytes.len() {
+        eprintln!("the field map covers {total} of {} bytes", bytes.len());
+    }
+    let mut at = 0;
+    let spans: Vec<(&str, usize, usize)> = parts
+        .iter()
+        .map(|&(name, len)| {
+            let span = (name, at, len);
+            at += len;
+            span
+        })
+        .collect();
+    let field_of = |byte: usize| -> String {
+        spans
+            .iter()
+            .find(|(_, start, len)| byte >= *start && byte < start + len)
+            .map(|(name, start, _)| format!("{name} +{}", byte - start))
+            .unwrap_or_else(|| "past the end".into())
+    };
+    eprintln!("field map: {spans:?}");
+    eprintln!("byte 76577 lies in {}", field_of(76577));
+    let canonical = normal_form;
+    let reference = canonical(&proof);
+    let mut flips: Vec<(usize, u8)> = vec![(76577, 0)];
+    for &(_, start, len) in &spans {
+        if len == 0 {
+            continue;
+        }
+        for byte in [start, start + len / 2, start + len - 1] {
+            flips.push((byte, 0));
+            flips.push((byte, 7));
+        }
+    }
+    let mut different: Vec<(usize, u8, String)> = Vec::new();
+    for (byte, bit) in flips {
+        if byte >= bytes.len() {
+            continue;
+        }
+        let mut b = bytes.clone();
+        b[byte] ^= 1 << bit;
+        let field = field_of(byte);
+        let verdict = match bincode::deserialize::<MachineProof<SC>>(&b) {
+            Err(_) => "does not parse".to_string(),
+            Ok(p) => match catch_unwind(AssertUnwindSafe(|| verify(&prover, &vk, &p))) {
+                Err(e) => format!("VERIFIER PANIC {}", panic_text(e)),
+                Ok(Err(e)) => format!("rejected ({})", e.chars().take(120).collect::<String>()),
+                Ok(Ok(())) if canonical(&p) == reference => "accepted, in an unread field".into(),
+                Ok(Ok(())) => {
+                    different.push((byte, bit, field.clone()));
+                    "ACCEPTED, A DIFFERENT PROOF".into()
+                }
+            },
+        };
+        eprintln!("flip bit {bit} of byte {byte} ({field}): {verdict}");
+    }
+    assert!(different.is_empty(), "accepted flips to a different proof: {different:?}");
 }
