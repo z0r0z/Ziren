@@ -117,6 +117,10 @@ imm-wrap-vk = ["zkm-recursion-core/imm-wrap-vk"]
 # review needs to read off the signature.
 type_complexity = "allow"
 
+[[example]]
+name = "zk_shrink"
+required-features = ["zk"]
+
 [[bin]]
 name = "proof_breakdown"
 path = "scripts/proof_breakdown.rs"
