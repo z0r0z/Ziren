@@ -129,6 +129,7 @@ fn main() -> anyhow::Result<()> {
 fn second_statement(a: &[String]) -> anyhow::Result<()> {
     use std::borrow::Borrow;
     use p3_field::PrimeField32;
+    use p3_koala_bear::KoalaBear;
     use zkm_recursion_core::air::{RecursionPublicValues, RECURSION_PUBLIC_VALUES_COL_MAP as COL};
     anyhow::ensure!(a.len() == 3, "zk_shrink --pv <program.elf> <n> <dir of an earlier run>");
     let earlier = Path::new(&a[2]);
@@ -136,22 +137,53 @@ fn second_statement(a: &[String]) -> anyhow::Result<()> {
     let prover = ZKMProver::<DefaultProverComponents>::uninitialized_with(Some(true));
     let opts = ZKMProverOpts::default();
     let (_, pk_d, program, vk) = prover.setup(&std::fs::read(&a[0])?);
-    let mut stdin = zkm_core_machine::io::ZKMStdin::new();
-    stdin.write(&n);
-    let t0 = Instant::now();
-    let core = prover.prove_core(&pk_d, program, &stdin, opts, zkm_core_executor::ZKMContext::default())?;
-    let public_values = core.public_values.clone();
-    let compressed = prover.compress(&vk, core, vec![], opts)?;
-    eprintln!("== second statement: core + compress in {:.1?}", t0.elapsed());
+    let saved = earlier.join(format!("second_compressed_{n}.bin"));
+    let (compressed, public_values): (ZKMReduceProof<CompressedSC>, ZKMPublicValues) =
+        if saved.exists() {
+            bincode::deserialize(&std::fs::read(&saved)?)?
+        } else {
+            let mut stdin = zkm_core_machine::io::ZKMStdin::new();
+            stdin.write(&n);
+            let t0 = Instant::now();
+            let core = prover.prove_core(
+                &pk_d,
+                program,
+                &stdin,
+                opts,
+                zkm_core_executor::ZKMContext::default(),
+            )?;
+            let public_values = core.public_values.clone();
+            let compressed = prover.compress(&vk, core, vec![], opts)?;
+            eprintln!("== second statement: core + compress in {:.1?}", t0.elapsed());
+            std::fs::write(&saved, bincode::serialize(&(&compressed, &public_values))?)?;
+            (compressed, public_values)
+        };
+    let root: &RecursionPublicValues<KoalaBear> = compressed.proof.public_values.as_slice().borrow();
+    eprintln!(
+        "== second statement root: exit code {}, complete {}, execution shard {}",
+        root.exit_code, root.is_complete, root.contains_execution_shard
+    );
     let t1 = Instant::now();
     let zk = prover.shrink_with::<Zk>(compressed, opts)?;
     eprintln!("== second statement: zk compact shrink in {:.1?}", t1.elapsed());
+    std::fs::write(earlier.join(format!("zk_shrink_second_{n}.bin")), bincode::serialize(&zk)?)?;
     let trusted = ZkShrinkVerifierData::from_trusted_key(zk.vk.clone());
+    let other: ZKMReduceProof<Zk> = bincode::deserialize(&std::fs::read(earlier.join("zk_shrink.bin"))?)?;
+    eprintln!(
+        "== zk shrink key ids: second {}, earlier {}",
+        hex::encode(trusted.id()),
+        hex::encode(zkm_pcs::shrink::zk_shrink_key_digest(&other.vk))
+    );
+    let expected = prover.zk_shrink_statement(&vk, &public_values);
+    for (i, (got, want)) in zk.proof.public_values.iter().zip(&expected).enumerate() {
+        if got != want {
+            eprintln!("== slot {i} ({}): proof {got}, statement {want}", slot_name(i));
+        }
+    }
     prover
         .verify_zk_shrink_with::<Keccak256Suite>(&zk, &vk, &trusted, &public_values)
         .map_err(|e| anyhow::anyhow!("second statement: {e:?}"))?;
 
-    let other: ZKMReduceProof<Zk> = bincode::deserialize(&std::fs::read(earlier.join("zk_shrink.bin"))?)?;
     let other_vk: zkm_prover::ZKMVerifyingKey =
         bincode::deserialize(&std::fs::read(earlier.join("application_vk.bin"))?)?;
     let other_pv: ZKMPublicValues =
@@ -188,8 +220,23 @@ fn second_statement(a: &[String]) -> anyhow::Result<()> {
         px.committed_value_digest == py.committed_value_digest,
     );
     anyhow::ensure!(equal_outside && zero_outside, "a public value outside the statement moved");
-    std::fs::write(earlier.join(format!("zk_shrink_second_{n}.bin")), bincode::serialize(&zk)?)?;
     Ok(())
+}
+
+/// The field of the recursion public values that slot `i` belongs to.
+fn slot_name(i: usize) -> &'static str {
+    use zkm_recursion_core::air::RECURSION_PUBLIC_VALUES_COL_MAP as COL;
+    let fields: [(&'static str, Vec<usize>); 8] = [
+        ("committed_value_digest", COL.committed_value_digest.iter().flat_map(|w| w.0).collect()),
+        ("zkm_vk_digest", COL.zkm_vk_digest.to_vec()),
+        ("vk_root", COL.vk_root.to_vec()),
+        ("digest", COL.digest.to_vec()),
+        ("exit_code", vec![COL.exit_code]),
+        ("is_complete", vec![COL.is_complete]),
+        ("contains_execution_shard", vec![COL.contains_execution_shard]),
+        ("deferred_proofs_digest", COL.deferred_proofs_digest.to_vec()),
+    ];
+    fields.iter().find(|(_, slots)| slots.contains(&i)).map_or("another field", |(name, _)| *name)
 }
 
 /// See the module documentation (`--inspect`).
