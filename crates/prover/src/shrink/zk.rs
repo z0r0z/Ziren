@@ -137,11 +137,22 @@ impl<C: ZKMProverComponents> ZKMProver<C> {
         application_vk: &ZKMVerifyingKey,
         public_values: &ZKMPublicValues,
     ) -> Vec<KoalaBear> {
+        self.zk_shrink_statement_for_digest(application_vk, &public_values.hash())
+    }
+
+    /// [`Self::zk_shrink_statement`] for the committed-value digest itself:
+    /// the 32 bytes the program commits, which an on-chain verifier computes
+    /// as the hash of the public values.
+    pub fn zk_shrink_statement_for_digest(
+        &self,
+        application_vk: &ZKMVerifyingKey,
+        committed_value_digest: &[u8; 32],
+    ) -> Vec<KoalaBear> {
         let zeros = [KoalaBear::ZERO; zkm_recursion_core::air::RECURSIVE_PROOF_NUM_PV_ELTS];
         let blank: &RecursionPublicValues<KoalaBear> = zeros.as_slice().borrow();
         let mut pv = *blank;
-        for (word, chunk) in pv.committed_value_digest.iter_mut().zip(public_values.hash().chunks(4))
-        {
+        let words = pv.committed_value_digest.iter_mut();
+        for (word, chunk) in words.zip(committed_value_digest.chunks(4)) {
             for (limb, &byte) in word.0.iter_mut().zip(chunk) {
                 *limb = KoalaBear::from_u32(u32::from(byte));
             }
@@ -169,12 +180,24 @@ impl<C: ZKMProverComponents> ZKMProver<C> {
         trusted: &ZkShrinkVerifierData<S>,
         public_values: &ZKMPublicValues,
     ) -> Result<(), MachineVerificationError<ZkCompactShrink<S>>> {
+        self.verify_zk_shrink_for_digest(proof, application_vk, trusted, &public_values.hash())
+    }
+
+    /// [`Self::verify_zk_shrink_with`] against the committed-value digest
+    /// itself ([`Self::zk_shrink_statement_for_digest`]).
+    pub fn verify_zk_shrink_for_digest<S: HashSuite>(
+        &self,
+        proof: &ZKMReduceProof<ZkCompactShrink<S>>,
+        application_vk: &ZKMVerifyingKey,
+        trusted: &ZkShrinkVerifierData<S>,
+        committed_value_digest: &[u8; 32],
+    ) -> Result<(), MachineVerificationError<ZkCompactShrink<S>>> {
         use zkm_pcs::shard_level::shard_proof::EvaluationProof;
         if !self.vk_verification || zkm_pcs::shrink::zk_shrink_key_digest(&proof.vk) != *trusted.id()
         {
             return Err(MachineVerificationError::InvalidVerificationKey);
         }
-        let expected = self.zk_shrink_statement(application_vk, public_values);
+        let expected = self.zk_shrink_statement_for_digest(application_vk, committed_value_digest);
         if proof.proof.public_values != expected {
             return Err(MachineVerificationError::InvalidPublicValues(
                 "zk shrink public values are not the statement",

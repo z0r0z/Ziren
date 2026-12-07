@@ -6,10 +6,13 @@
 //!       <proof.bin> <program.elf> <public_values.bin> <out dir> [reference shrink.bin]
 //!
 //! `--pv <program.elf> <n> <dir of an earlier run>` proves another statement
-//! (the program on input `n`: core, compress, zk shrink) and checks it against
-//! the earlier run's zk shrink: the same zk shrink key, both proofs accepted
-//! under it, every public value outside the statement equal (and zero) and
-//! the statement's own slots different.
+//! (the program on input `n`: core, compress, zk shrink, each saved in that
+//! directory and reused when present) and checks it against the earlier run's
+//! zk shrink: the same zk shrink key, both proofs accepted under it, every
+//! public value outside the statement equal (and zero) and the statement's own
+//! slots different.  The second statement's committed-value digest is the one
+//! its compress root carries (`verify_zk_shrink_for_digest`), so a program
+//! whose entrypoint hashes its public values differently is still checked.
 //!
 //! `--inspect <proof.bin>` prints where the bytes of a saved zk shrink go.
 use std::path::Path;
@@ -163,10 +166,30 @@ fn second_statement(a: &[String]) -> anyhow::Result<()> {
         "== second statement root: exit code {}, complete {}, execution shard {}",
         root.exit_code, root.is_complete, root.contains_execution_shard
     );
-    let t1 = Instant::now();
-    let zk = prover.shrink_with::<Zk>(compressed, opts)?;
-    eprintln!("== second statement: zk compact shrink in {:.1?}", t1.elapsed());
-    std::fs::write(earlier.join(format!("zk_shrink_second_{n}.bin")), bincode::serialize(&zk)?)?;
+    let mut digest = [0u8; 32];
+    let limbs = root.committed_value_digest.iter().flat_map(|w| w.0);
+    for (byte, limb) in digest.iter_mut().zip(limbs) {
+        let value = limb.as_canonical_u32();
+        anyhow::ensure!(value < 256, "a committed digest limb is not a byte");
+        *byte = value as u8;
+    }
+    eprintln!(
+        "== second statement committed digest {} (SHA-256 of its public values {}: equal {})",
+        hex::encode(digest),
+        hex::encode(public_values.hash()),
+        digest == public_values.hash()
+    );
+    let saved_zk = earlier.join(format!("zk_shrink_second_{n}.bin"));
+    let zk: ZKMReduceProof<Zk> = if saved_zk.exists() {
+        eprintln!("== second statement: zk compact shrink loaded from {}", saved_zk.display());
+        bincode::deserialize(&std::fs::read(&saved_zk)?)?
+    } else {
+        let t1 = Instant::now();
+        let zk = prover.shrink_with::<Zk>(compressed, opts)?;
+        eprintln!("== second statement: zk compact shrink in {:.1?}", t1.elapsed());
+        std::fs::write(&saved_zk, bincode::serialize(&zk)?)?;
+        zk
+    };
     let trusted = ZkShrinkVerifierData::from_trusted_key(zk.vk.clone());
     let other: ZKMReduceProof<Zk> = bincode::deserialize(&std::fs::read(earlier.join("zk_shrink.bin"))?)?;
     eprintln!(
@@ -174,15 +197,17 @@ fn second_statement(a: &[String]) -> anyhow::Result<()> {
         hex::encode(trusted.id()),
         hex::encode(zkm_pcs::shrink::zk_shrink_key_digest(&other.vk))
     );
-    let expected = prover.zk_shrink_statement(&vk, &public_values);
+    let expected = prover.zk_shrink_statement_for_digest(&vk, &digest);
     for (i, (got, want)) in zk.proof.public_values.iter().zip(&expected).enumerate() {
         if got != want {
             eprintln!("== slot {i} ({}): proof {got}, statement {want}", slot_name(i));
         }
     }
+    let t2 = Instant::now();
     prover
-        .verify_zk_shrink_with::<Keccak256Suite>(&zk, &vk, &trusted, &public_values)
+        .verify_zk_shrink_for_digest::<Keccak256Suite>(&zk, &vk, &trusted, &digest)
         .map_err(|e| anyhow::anyhow!("second statement: {e:?}"))?;
+    eprintln!("== second statement: native zk verification passed in {:.1?}", t2.elapsed());
 
     let other_vk: zkm_prover::ZKMVerifyingKey =
         bincode::deserialize(&std::fs::read(earlier.join("application_vk.bin"))?)?;
@@ -219,6 +244,9 @@ fn second_statement(a: &[String]) -> anyhow::Result<()> {
         px.zkm_vk_digest == py.zkm_vk_digest,
         px.committed_value_digest == py.committed_value_digest,
     );
+    for &i in statement.iter().filter(|&&i| x[i] == y[i]) {
+        eprintln!("== statement slot {i} ({}) equal in both: {}", slot_name(i), x[i]);
+    }
     anyhow::ensure!(equal_outside && zero_outside, "a public value outside the statement moved");
     Ok(())
 }
