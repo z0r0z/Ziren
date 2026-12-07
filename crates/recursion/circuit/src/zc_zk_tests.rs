@@ -26,7 +26,7 @@ use zkm_recursion_compiler::ir::{Builder, Ext, Felt, SymbolicExt};
 use zkm_recursion_core::machine::RecursionAir;
 use zkm_recursion_core::Runtime;
 
-use crate::challenger::{CanObserveVariable, CanSampleBitsVariable, CanSampleVariable, FieldChallengerVariable};
+use crate::challenger::{DuplexChallengerVariable, CanObserveVariable, CanSampleBitsVariable, CanSampleVariable, FieldChallengerVariable};
 use crate::chip_opened_values::{JaggedAirOpenedValues, JaggedChipOpenedValues, JaggedShardOpenedValues};
 use crate::jagged_zk::{verify_jagged_zk, JaggedReductionVariable, ZkJaggedShape};
 use crate::logup_proof::{ChipEvaluation, LogUpEvaluations};
@@ -128,8 +128,16 @@ fn replay(v: &J, check: bool) -> ReplayChallenger {
     }
 }
 
-/// The zerocheck stage on `v` (zc.json); `shape` the genuine vectors (heights). `check`: observations and the native claim.
-fn run_zc(v: &J, shape: &J, check: bool) -> Result<(), String> {
+/// Builds the zerocheck stage on `v` (zc.json) into `builder` with challenger `ch`, its witness into `witness`;
+/// `shape` the genuine vectors (heights). `check`: the claim must equal the native one. Panics on a shape mismatch.
+fn zc_stage<FC: FieldChallengerVariable<C, Felt<F>>>(
+    builder: &mut Builder<C>,
+    v: &J,
+    shape: &J,
+    ch: &mut FC,
+    check: bool,
+    witness: &mut Vec<WitnessBlock<C>>,
+) {
     // the zk shrink machine; its chips in name order are the shard's
     let machine = A::shrink_machine(SC::default());
     let mut chip_refs: Vec<&MachineChip<SC, A>> = machine.chips().iter().collect();
@@ -182,77 +190,75 @@ fn run_zc(v: &J, shape: &J, check: bool) -> Result<(), String> {
     let pvs: Vec<F> = us(&v["public_values"]).into_iter().map(|x| F::from_u32(x as u32)).collect();
     assert_eq!(v["chips"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>(), names);
 
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut builder = Builder::<C>::default();
-        let zc_var = Witnessable::<C>::read(&zc, &mut builder);
-        let gkr_var = Witnessable::<C>::read(&gkr, &mut builder);
-        let opened_var = Witnessable::<C>::read(&opened, &mut builder);
-        let pv_var = Witnessable::<C>::read(&pvs, &mut builder);
-        let mut ch = replay(v, check);
-        let claim = verify_zerocheck_zk::<C, SC, A, _>(
-            &mut builder,
-            &chip_refs,
-            &zc_var,
-            &gkr_var,
-            &pv_var,
-            n,
-            &mut ch,
-            &opened_var,
-            &heights,
-            &constrained,
-            &layout,
-        );
-        if check {
-            assert!(ch.exts.is_empty(), "the circuit samples fewer challenges than native");
-            assert!(ch.observed.unwrap().is_empty(), "the circuit observes fewer felts than native");
-            let native = &v["claim"];
-            builder.assert_ext_eq(claim.value, ef(&native["value"]));
-            let basis = |l: usize| EF::from_basis_coefficients_fn(|i| if i == l { F::ONE } else { F::ZERO });
-            let half = F::TWO.inverse();
-            let mut acc: BTreeMap<usize, SymbolicExt<F, EF>> = BTreeMap::new();
-            for &(o, w) in &claim.cells {
-                for l in 0..5 {
-                    *acc.entry(o + l).or_insert(SymbolicExt::ZERO) += SymbolicExt::<F, EF>::from(w) * basis(l);
-                }
-            }
-            let (offset, degree, rho, point) = claim.mask.as_ref().expect("the zerocheck claim has a mask");
-            assert_eq!(*degree, zkm_pcs::zk_mask::ZEROCHECK_MASK_DEGREE);
-            let mut at = *offset;
-            for z in point {
-                let mut power: SymbolicExt<F, EF> = SymbolicExt::ONE;
-                for _ in 0..*degree {
-                    power = power * SymbolicExt::<F, EF>::from(*z);
-                    let w = (power - SymbolicExt::<F, EF>::from(half)) * SymbolicExt::<F, EF>::from(*rho);
-                    for l in 0..5 {
-                        *acc.entry(at).or_insert(SymbolicExt::ZERO) += w * basis(l);
-                        at += 1;
-                    }
-                }
-            }
-            let mut nat: BTreeMap<usize, EF> = BTreeMap::new();
-            for p in native["weights"].as_array().unwrap() {
-                *nat.entry(p[0].as_u64().unwrap() as usize).or_insert(EF::ZERO) += ef(&p[1]);
-            }
-            for o in nat.keys() {
-                assert!(acc.contains_key(o), "native weighs cell {o}, the circuit does not");
-            }
-            for (o, w) in acc {
-                builder.assert_ext_eq(w, nat.get(&o).copied().unwrap_or(EF::ZERO));
+    let zc_var = Witnessable::<C>::read(&zc, builder);
+    let gkr_var = Witnessable::<C>::read(&gkr, builder);
+    let opened_var = Witnessable::<C>::read(&opened, builder);
+    let pv_var = Witnessable::<C>::read(&pvs, builder);
+    let claim = verify_zerocheck_zk::<C, SC, A, _>(
+        builder,
+        &chip_refs,
+        &zc_var,
+        &gkr_var,
+        &pv_var,
+        n,
+        ch,
+        &opened_var,
+        &heights,
+        &constrained,
+        &layout,
+    );
+    if check {
+        let native = &v["claim"];
+        builder.assert_ext_eq(claim.value, ef(&native["value"]));
+        let basis = |l: usize| EF::from_basis_coefficients_fn(|i| if i == l { F::ONE } else { F::ZERO });
+        let half = F::TWO.inverse();
+        let mut acc: BTreeMap<usize, SymbolicExt<F, EF>> = BTreeMap::new();
+        for &(o, w) in &claim.cells {
+            for l in 0..5 {
+                *acc.entry(o + l).or_insert(SymbolicExt::ZERO) += SymbolicExt::<F, EF>::from(w) * basis(l);
             }
         }
-        let mut witness: Vec<WitnessBlock<C>> = Vec::new();
-        Witnessable::<C>::write(&zc, &mut witness);
-        Witnessable::<C>::write(&gkr, &mut witness);
-        Witnessable::<C>::write(&opened, &mut witness);
-        Witnessable::<C>::write(&pvs, &mut witness);
-        (builder.into_operations(), witness)
-    }))
-    .map_err(|e| format!("build: {}", panic_msg(&e)))?;
-    execute(built.0, built.1)
+        let (offset, degree, rho, point) = claim.mask.as_ref().expect("the zerocheck claim has a mask");
+        assert_eq!(*degree, zkm_pcs::zk_mask::ZEROCHECK_MASK_DEGREE);
+        let mut at = *offset;
+        for z in point {
+            let mut power: SymbolicExt<F, EF> = SymbolicExt::ONE;
+            for _ in 0..*degree {
+                power = power * SymbolicExt::<F, EF>::from(*z);
+                let w = (power - SymbolicExt::<F, EF>::from(half)) * SymbolicExt::<F, EF>::from(*rho);
+                for l in 0..5 {
+                    *acc.entry(at).or_insert(SymbolicExt::ZERO) += w * basis(l);
+                    at += 1;
+                }
+            }
+        }
+        let mut nat: BTreeMap<usize, EF> = BTreeMap::new();
+        for p in native["weights"].as_array().unwrap() {
+            *nat.entry(p[0].as_u64().unwrap() as usize).or_insert(EF::ZERO) += ef(&p[1]);
+        }
+        for o in nat.keys() {
+            assert!(acc.contains_key(o), "native weighs cell {o}, the circuit does not");
+        }
+        for (o, w) in acc {
+            builder.assert_ext_eq(w, nat.get(&o).copied().unwrap_or(EF::ZERO));
+        }
+    }
+    Witnessable::<C>::write(&zc, witness);
+    Witnessable::<C>::write(&gkr, witness);
+    Witnessable::<C>::write(&opened, witness);
+    Witnessable::<C>::write(&pvs, witness);
 }
 
-/// The jagged stage on `v` (jagged.json); the packing comes from `shape` (the genuine vectors).
-fn run_jagged(v: &J, shape: &J, check: bool) -> Result<(), String> {
+/// Builds the jagged stage on `v` (jagged.json); the packing comes from `shape` (the genuine vectors, standing in for
+/// the key's). `check`: the outputs must equal the native ones. Panics on a shape mismatch.
+fn jagged_stage<FC: FieldChallengerVariable<C, Felt<F>>>(
+    builder: &mut Builder<C>,
+    v: &J,
+    shape: &J,
+    ch: &mut FC,
+    check: bool,
+    witness: &mut Vec<WitnessBlock<C>>,
+) {
     let pk = ZkJaggedShape {
         chip_infos: shape["chip_infos"].as_array().unwrap().iter().map(|c| { let c = us(c); (c[0], c[1]) }).collect(),
         offsets: us(&shape["offsets"]),
@@ -262,9 +268,7 @@ fn run_jagged(v: &J, shape: &J, check: bool) -> Result<(), String> {
     };
     // A mutant's own packing must be the key's: the circuit has no input for it.
     for k in ["chip_infos", "offsets", "total_values", "log_dense_size", "log_stacking_height"] {
-        if v[k] != shape[k] {
-            return Err(format!("build: the packing's {k} is not the key's"));
-        }
+        assert!(v[k] == shape[k], "the packing's {k} is not the key's");
     }
     let z_row = efs(&v["z_row"]);
     let y: Vec<Vec<EF>> = v["y_per_chip"].as_array().unwrap().iter().map(efs).collect();
@@ -274,53 +278,185 @@ fn run_jagged(v: &J, shape: &J, check: bool) -> Result<(), String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| efs(r).try_into().map_err(|_| "a reduction round is not three evaluations".to_string()))
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("build: {e}"))?;
+        .map(|r| efs(r).try_into().expect("a reduction round is not three evaluations"))
+        .collect();
     let eval_point = efs(&red["eval_point"]);
     let q = ef(&red["q_at_z"]);
     let je = psp(&v["jagged_eval"]);
 
+    let z_row_v = Witnessable::<C>::read(&z_row, builder);
+    let y_v = Witnessable::<C>::read(&y, builder);
+    let om_v = Witnessable::<C>::read(&om, builder);
+    let red_v = JaggedReductionVariable::<C> {
+        rounds: Witnessable::<C>::read(&rounds, builder),
+        eval_point: Witnessable::<C>::read(&eval_point, builder),
+        q_at_z: Witnessable::<C>::read(&q, builder),
+    };
+    let je_v = Witnessable::<C>::read(&je, builder);
+    let out = verify_jagged_zk::<C, _>(builder, &pk, &z_row_v, &y_v, &om_v, &red_v, &je_v, ch);
+    if check {
+        let o = &v["out"];
+        assert_eq!(out.z_col.len(), efs(&o["z_col"]).len());
+        for (a, b) in out.z_col.iter().zip(efs(&o["z_col"])) {
+            builder.assert_ext_eq(*a, b);
+        }
+        builder.assert_ext_eq(out.rho, ef(&o["rho"]));
+        for (a, b) in out.z_star.iter().zip(efs(&o["z_star"])) {
+            builder.assert_ext_eq(*a, b);
+        }
+        builder.assert_ext_eq(out.w_at_z, ef(&o["w_at_z"]));
+        builder.assert_ext_eq(out.final_claim, ef(&o["final_claim"]));
+    }
+    Witnessable::<C>::write(&z_row, witness);
+    Witnessable::<C>::write(&y, witness);
+    Witnessable::<C>::write(&om, witness);
+    Witnessable::<C>::write(&rounds, witness);
+    Witnessable::<C>::write(&eval_point, witness);
+    Witnessable::<C>::write(&q, witness);
+    Witnessable::<C>::write(&je, witness);
+}
+
+type Ops = zkm_recursion_compiler::prelude::TracedVec<zkm_recursion_compiler::ir::DslIr<C>>;
+
+fn build(f: impl FnOnce(&mut Builder<C>, &mut Vec<WitnessBlock<C>>)) -> Result<(), String> {
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut builder = Builder::<C>::default();
-        let z_row_v = Witnessable::<C>::read(&z_row, &mut builder);
-        let y_v = Witnessable::<C>::read(&y, &mut builder);
-        let om_v = Witnessable::<C>::read(&om, &mut builder);
-        let red_v = JaggedReductionVariable::<C> {
-            rounds: Witnessable::<C>::read(&rounds, &mut builder),
-            eval_point: Witnessable::<C>::read(&eval_point, &mut builder),
-            q_at_z: Witnessable::<C>::read(&q, &mut builder),
-        };
-        let je_v = Witnessable::<C>::read(&je, &mut builder);
-        let mut ch = replay(v, check);
-        let out = verify_jagged_zk::<C, _>(&mut builder, &pk, &z_row_v, &y_v, &om_v, &red_v, &je_v, &mut ch);
-        if check {
-            assert!(ch.exts.is_empty(), "the circuit samples fewer challenges than native");
-            assert!(ch.observed.unwrap().is_empty(), "the circuit observes fewer felts than native");
-            let o = &v["out"];
-            for (a, b) in out.z_col.iter().zip(efs(&o["z_col"])) {
-                builder.assert_ext_eq(*a, b);
-            }
-            assert_eq!(out.z_col.len(), efs(&o["z_col"]).len());
-            builder.assert_ext_eq(out.rho, ef(&o["rho"]));
-            for (a, b) in out.z_star.iter().zip(efs(&o["z_star"])) {
-                builder.assert_ext_eq(*a, b);
-            }
-            builder.assert_ext_eq(out.w_at_z, ef(&o["w_at_z"]));
-            builder.assert_ext_eq(out.final_claim, ef(&o["final_claim"]));
-        }
         let mut witness: Vec<WitnessBlock<C>> = Vec::new();
-        Witnessable::<C>::write(&z_row, &mut witness);
-        Witnessable::<C>::write(&y, &mut witness);
-        Witnessable::<C>::write(&om, &mut witness);
-        Witnessable::<C>::write(&rounds, &mut witness);
-        Witnessable::<C>::write(&eval_point, &mut witness);
-        Witnessable::<C>::write(&q, &mut witness);
-        Witnessable::<C>::write(&je, &mut witness);
-        (builder.into_operations(), witness)
+        f(&mut builder, &mut witness);
+        let ops: Ops = builder.into_operations();
+        (ops, witness)
     }))
     .map_err(|e| format!("build: {}", panic_msg(&e)))?;
     execute(built.0, built.1)
+}
+
+/// The zerocheck stage alone, on the replayed Keccak challenges.
+fn run_zc(v: &J, shape: &J, check: bool) -> Result<(), String> {
+    build(|b, w| {
+        let mut ch = replay(v, check);
+        zc_stage(b, v, shape, &mut ch, check, w);
+        if check {
+            assert!(ch.exts.is_empty(), "the circuit samples fewer challenges than native");
+            assert!(ch.observed.unwrap().is_empty(), "the circuit observes fewer felts than native");
+        }
+    })
+}
+
+/// The jagged stage alone, on the replayed Keccak challenges.
+fn run_jagged(v: &J, shape: &J, check: bool) -> Result<(), String> {
+    build(|b, w| {
+        let mut ch = replay(v, check);
+        jagged_stage(b, v, shape, &mut ch, check, w);
+        if check {
+            assert!(ch.exts.is_empty(), "the circuit samples fewer challenges than native");
+            assert!(ch.observed.unwrap().is_empty(), "the circuit observes fewer felts than native");
+        }
+    })
+}
+
+// ---- the Poseidon2 zk ring: the circuit's own transcript -----------------------------------------------------
+
+/// The native transcript log (`TLOG O <felt>` observe, `TLOG W <felt>` one sampled felt, `TLOG S <stage>` stage start)
+/// replayed into the host Poseidon2 duplex sponge, every sample checked against the log. Returns the sponge at the
+/// start of each named stage.
+fn host_states(log: &str) -> BTreeMap<String, zkm_pcs::InnerChallenger> {
+    use p3_challenger::{CanObserve, CanSample};
+    let mut ch = zkm_pcs::InnerChallenger::new(zkm_primitives::poseidon2_init());
+    let mut out = BTreeMap::new();
+    for line in log.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.as_slice() {
+            ["TLOG", "O", x] => ch.observe(F::from_u32(u32::from_str_radix(x, 16).unwrap())),
+            ["TLOG", "W", x] => {
+                let s: F = ch.sample();
+                assert_eq!(s, F::from_u32(u32::from_str_radix(x, 16).unwrap()), "the host sponge is not the native transcript");
+            }
+            ["TLOG", "S", name] => {
+                out.insert(name.to_string(), ch.clone());
+            }
+            _ => panic!("transcript line {line}"),
+        }
+    }
+    out
+}
+
+fn challenger_var(builder: &mut Builder<C>, h: &zkm_pcs::InnerChallenger) -> DuplexChallengerVariable<C> {
+    DuplexChallengerVariable {
+        sponge_state: core::array::from_fn(|i| builder.constant(h.sponge_state[i])),
+        input_buffer: h.input_buffer.iter().map(|&x| builder.constant(x)).collect(),
+        output_buffer: h.output_buffer.iter().map(|&x| builder.constant(x)).collect(),
+    }
+}
+
+/// Zerocheck then the jagged layer in one program on the circuit's own Poseidon2 challenger, started from the native
+/// sponge at the zerocheck's start (the earlier stages observe nothing these mutate). With `check`, the outputs equal
+/// native and the circuit's sponge at the end equals the native sponge at the WHIR stage's start: the circuit observed
+/// and sampled exactly what native did.
+fn run_p2(zv: &J, jv: &J, gz: &J, gj: &J, states: &BTreeMap<String, zkm_pcs::InnerChallenger>, check: bool) -> Result<(), String> {
+    build(|b, w| {
+        let mut ch = challenger_var(b, &states["zerocheck"]);
+        zc_stage(b, zv, gz, &mut ch, check, w);
+        jagged_stage(b, jv, gj, &mut ch, check, w);
+        if check {
+            let end = &states["whir"];
+            assert_eq!(ch.input_buffer.len(), end.input_buffer.len(), "input buffer length");
+            assert_eq!(ch.output_buffer.len(), end.output_buffer.len(), "output buffer length");
+            for (a, &x) in ch.sponge_state.iter().zip(end.sponge_state.iter()) {
+                b.assert_felt_eq(*a, x);
+            }
+            for (a, &x) in ch.input_buffer.iter().zip(end.input_buffer.iter()) {
+                b.assert_felt_eq(*a, x);
+            }
+            for (a, &x) in ch.output_buffer.iter().zip(end.output_buffer.iter()) {
+                b.assert_felt_eq(*a, x);
+            }
+        }
+    })
+}
+
+fn p2_states() -> BTreeMap<String, zkm_pcs::InnerChallenger> {
+    host_states(&std::fs::read_to_string(data_dir("p2").join("transcript.log")).unwrap())
+}
+
+#[test]
+fn genuine_p2_real_transcript() {
+    let dir = data_dir("p2");
+    let (zv, jv) = (load(&dir, "zc.json"), load(&dir, "jagged.json"));
+    run_p2(&zv, &jv, &zv, &jv, &p2_states(), true).unwrap();
+}
+
+/// A transcript that differs anywhere before the zerocheck (one more observed felt) must fail on the real challenger.
+#[test]
+fn p2_shifted_transcript_fails() {
+    use p3_challenger::CanObserve;
+    let dir = data_dir("p2");
+    let (zv, jv) = (load(&dir, "zc.json"), load(&dir, "jagged.json"));
+    let mut states = p2_states();
+    states.get_mut("zerocheck").unwrap().observe(F::ONE);
+    assert!(run_p2(&zv, &jv, &zv, &jv, &states, false).is_err());
+}
+
+/// Every mutant under `ZK_ZC_P2_MUTANTS` (zcvec.py --p2-mutants; all refused natively by `zk_p2_oracle`) on the real
+/// challenger, no output check: only the circuit's constraints and shape checks can refuse.
+#[test]
+#[ignore]
+fn p2_mutants() {
+    let root = std::path::PathBuf::from(std::env::var("ZK_ZC_P2_MUTANTS").expect("ZK_ZC_P2_MUTANTS=<dir>"));
+    let g = data_dir("p2");
+    let (gz, gj) = (load(&g, "zc.json"), load(&g, "jagged.json"));
+    let states = p2_states();
+    println!("MUTANT genuine {}", match run_p2(&gz, &gj, &gz, &gj, &states, false) { Ok(()) => "accept".into(), Err(e) => format!("REFUSE({e})") });
+    let mut names: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+    names.sort();
+    for dir in names {
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let r = run_p2(&load(&dir, "zc.json"), &load(&dir, "jagged.json"), &gz, &gj, &states, false);
+        let v = match r {
+            Ok(()) => "accept".to_string(),
+            Err(e) => format!("REFUSE({})", e.chars().take(90).collect::<String>().replace('\n', " ")),
+        };
+        println!("MUTANT {name} {v}");
+    }
 }
 
 fn genuine(proof: &str) {
