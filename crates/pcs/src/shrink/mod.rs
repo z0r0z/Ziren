@@ -9,7 +9,7 @@ pub use compact::*;
 #[cfg(feature = "zk")]
 pub use zk::{zk_shrink_key_digest, ZkCompactShrink, ZkShrinkVerifierData};
 #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
-pub use zk::ZkCompactShrinkFixed;
+pub use zk::{ZkCompactShrinkFixed, ZkCompactShrinkRecording, ZkCompactShrinkReplay};
 pub use suites::{Blake3Suite, HashSuite, Keccak256Suite, Sha256Suite};
 
 /// Independently approved verifying key. Construct at trusted setup, never

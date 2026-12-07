@@ -279,6 +279,10 @@ where
             *o += eq_hi[xb] * c;
         }
     }
+    // Prover-side only: the verifier fixes the degree itself (it rejects a
+    // skip message of any length but `SKIP_POLY_LEN`), so this guards no
+    // verifier input.  A release prover truncates, which is what the tests
+    // that prove a violated real row (and see it rejected) rely on.
     debug_assert!(
         s[SKIP_POLY_LEN..].iter().all(|c| c.is_zero()),
         "zk skip message exceeds degree 60: a constraint of degree > 3 or an unsatisfied real row"

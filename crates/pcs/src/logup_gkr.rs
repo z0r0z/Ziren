@@ -27,6 +27,10 @@
 /// the term at 100, which is the minimum-component convention, and 22 put it at
 /// 106, which is what a union above 100 needs.
 pub fn gkr_grinding_bits() -> usize {
+    #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
+    if let Some(bits) = crate::zk_test_hooks::grinding_bits() {
+        return bits;
+    }
     crate::params::env_usize("ZIREN_LOGUP_GRINDING_BITS", 22)
 }
 

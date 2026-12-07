@@ -570,6 +570,8 @@ where
                 crate::shard_level::zk::zk_random_rows::<Val<SC>, SC::Challenge>(),
                 &mut crate::zk_rng::rng(),
             );
+            #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
+            crate::zk_test_hooks::tamper_traces(&mut named_traces);
         }
 
         let chip_ordering: hashbrown::HashMap<String, usize> =

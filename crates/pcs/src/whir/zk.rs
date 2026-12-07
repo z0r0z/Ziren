@@ -548,9 +548,20 @@ where
     let mut stored = polys.clone();
     let matrices: Vec<RowMajorMatrix<F>> = if main {
         let mut rng = crate::zk_rng::rng();
-        let cells = random_cells(&mut rng, region_cells(lsh));
-        let masks = input_mask_cells(&random_sigma(&mut rng, w));
-        let seeds = random_cells(&mut rng, polys.len() * stage.seeds * w);
+        #[allow(unused_mut)]
+        let mut cells = random_cells(&mut rng, region_cells(lsh));
+        #[allow(unused_mut)]
+        let mut masks = input_mask_cells(&random_sigma(&mut rng, w));
+        #[allow(unused_mut)]
+        let mut seeds = random_cells(&mut rng, polys.len() * stage.seeds * w);
+        #[cfg(any(test, feature = "zk-test-hooks"))]
+        {
+            crate::zk_test_hooks::override_region(&mut cells);
+            if crate::zk_test_hooks::whir_masks_off() {
+                masks.iter_mut().for_each(|c| *c = F::ZERO);
+                seeds.iter_mut().for_each(|c| *c = F::ZERO);
+            }
+        }
         let last = polys.len() - 1;
         let matrices = polys
             .iter()
@@ -654,6 +665,17 @@ fn next_message(rng: &mut StdRng, stage: &ZkStage, next: &ZkStage, folded: &[EF]
     aux[carried + stage.aux..carried + next.carried].copy_from_slice(&folded[..stage.seeds]);
     let pad = next.aux_len() - carried - next.carried;
     aux[carried + next.carried..].copy_from_slice(&random_ef(rng, pad));
+    // Test-only: the stage's seeds, mask coordinates and pad off.
+    #[cfg(any(test, feature = "zk-test-hooks"))]
+    if crate::zk_test_hooks::whir_masks_off() {
+        msg[..next.main_offset()].iter_mut().for_each(|c| *c = EF::ZERO);
+        let aux = &mut msg[next.aux_offset()..];
+        for b in 0..w {
+            aux[b] = EF::ZERO;
+            aux[w + b] = EF::ZERO;
+        }
+        aux[carried + next.carried..].iter_mut().for_each(|c| *c = EF::ZERO);
+    }
     msg
 }
 
@@ -818,7 +840,13 @@ where
     real[input.main_offset()..input.aux_offset()].copy_from_slice(&eq_sp);
     {
         let cells_at = input.aux_offset() + INPUT_MASK_ROWS * w;
-        let inverse_last = last_coefficient.inverse();
+        // `λ = 0` (probability `2^-155`) has no inverse: the verifier rejects
+        // that transcript as degenerate, and the prover stops here rather
+        // than emit a proof whose masks it cannot weight.  A resample would
+        // change the transcript the verifier replays.
+        let inverse_last = last_coefficient
+            .try_inverse()
+            .expect("degenerate challenge: the zk WHIR batching challenge λ is zero");
         let mut j = 0usize;
         for gs in &coefficients {
             for &g in gs {
@@ -926,6 +954,10 @@ where
             alloc::vec![encode_ext(ef_dft.as_ref(), &next_msg, next.width, next.domain_log)];
         if s + 2 == n {
             mask_row = random_ef(&mut rng, next.coefficients());
+            #[cfg(any(test, feature = "zk-test-hooks"))]
+            if crate::zk_test_hooks::whir_masks_off() {
+                mask_row.iter_mut().for_each(|c| *c = EF::ZERO);
+            }
             matrices.push(encode_ext(ef_dft.as_ref(), &mask_row, 1, next.domain_log));
         }
         let (commitment, this_tree) = mmcs.commit(matrices);
@@ -1565,6 +1597,18 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
                 bits >= target,
                 "zk compact schedule: stage {s} folding step {step} at {bits} bits < {target}"
             );
+        }
+    }
+    // Test-only: every grind at the hooks' bits, the queries unchanged.
+    #[cfg(any(test, feature = "zk-test-hooks"))]
+    if let Some(g) = crate::zk_test_hooks::grinding_bits() {
+        cfg.batch_pow_bits = g;
+        cfg.final_pow_bits = g;
+        cfg.starting_folding_pow_bits.iter_mut().for_each(|b| *b = g);
+        cfg.final_folding_pow_bits.iter_mut().for_each(|b| *b = g);
+        for rp in &mut cfg.round_parameters {
+            rp.queries_pow_bits = g;
+            rp.pow_bits.iter_mut().for_each(|b| *b = g);
         }
     }
     cfg

@@ -139,6 +139,8 @@ where
         super::zk::num_interaction_variables(chips),
     );
     let region = zk_region_of::<SC>(&precomputed_commit);
+    #[cfg(any(test, feature = "zk-test-hooks"))]
+    crate::zk_test_hooks::note_layout(&layout);
 
     let (logup_gkr_proof, mut zk_claims) = {
         let _span = tracing::info_span!("zk logup gkr proof").entered();
