@@ -43,11 +43,45 @@ extern crate alloc;
 type E<C> = Ext<<C as zkm_recursion_compiler::ir::Config>::F, <C as zkm_recursion_compiler::ir::Config>::EF>;
 type S<C> = SymbolicExt<<C as zkm_recursion_compiler::ir::Config>::F, <C as zkm_recursion_compiler::ir::Config>::EF>;
 
-/// A cell claim on the mask region (host [`zkm_pcs::zk_mask::ZkCellClaim`]): `Σ weight·cell[offset] = value`.
+/// A cell claim on the mask region, the shared shape of `logup_gkr_zk::ZkCellClaimVariable` (zk-rec-gkr 9014abb):
+/// `value = Σ_cells ef_cell_weights(o, w) + mask_claim_weights(offset, degree, point, ρ)` over the region's cells.
+/// The mask degree is explicit (GKR 5, zerocheck 4), never inferred from the offset.
 #[derive(Clone)]
-pub struct ZkCellClaimVariable<C: CircuitConfig> {
-    pub value: E<C>,
-    pub weights: Vec<(usize, E<C>)>,
+pub struct ZkCellClaimVariable<C: zkm_recursion_compiler::ir::Config> {
+    pub value: Ext<C::F, C::EF>,
+    pub cells: Vec<(usize, Ext<C::F, C::EF>)>,
+    pub mask: Option<(usize, usize, Ext<C::F, C::EF>, Vec<Ext<C::F, C::EF>>)>,
+}
+
+/// The base-cell weights of a claim (host `expand_claim_host`), in the host's order. Native drops zero mask weights
+/// before its region bound; a circuit cannot branch on a value, so every mask cell is bound to the region: stricter
+/// only for a mask that would reach past the region with zero weights, which no honest claim does.
+fn expand_claim<C: CircuitConfig>(builder: &mut Builder<C>, c: &ZkCellClaimVariable<C>, region: usize) -> Vec<(usize, S<C>)> {
+    let mut out = Vec::new();
+    for &(o, w) in &c.cells {
+        assert!(o + EF_DIM <= region, "zk whir: a claim on a cell outside the mask region");
+        for u in 0..EF_DIM {
+            out.push((o + u, S::<C>::from(w) * basis::<C>(u)));
+        }
+    }
+    if let Some((offset, degree, rho, point)) = &c.mask {
+        assert!(*degree >= 1, "zk whir: a mask needs a positive degree");
+        assert!(offset + point.len() * degree * EF_DIM <= region, "zk whir: a claim on a cell outside the mask region");
+        let half = C::EF::TWO.inverse();
+        let mut k = *offset;
+        for &z in point {
+            let mut power = S::<C>::ONE;
+            for _ in 0..*degree {
+                power *= z;
+                let wv: E<C> = builder.eval((power.clone() - half) * *rho);
+                for u in 0..EF_DIM {
+                    out.push((k, S::<C>::from(wv) * basis::<C>(u)));
+                    k += 1;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The jagged reduction's side of the opening (host [`zkm_pcs::whir::zk::ZkJaggedInput`]).
@@ -340,11 +374,8 @@ impl<HV> RecursiveZkWhirVerifier<HV> {
             "zk whir: blinded stripe values and mask sums"
         );
         assert!(point.len() <= ZK_MASK_MAX_VARS, "zk whir: mask point");
-        for c in shard_claims {
-            for &(o, _) in &c.weights {
-                assert!(o < region, "zk whir: a claim on a cell outside the mask region");
-            }
-        }
+        let expanded: Vec<(E<C>, Vec<(usize, S<C>)>)> =
+            shard_claims.iter().map(|c| (c.value, expand_claim::<C>(builder, c, region))).collect();
         let sent = &proof.batch_evaluations[0];
         let masks_sent = &proof.batch_evaluations[1];
 
@@ -417,9 +448,8 @@ impl<HV> RecursiveZkWhirVerifier<HV> {
             }
         }
         let mut power = mu;
-        for (value, weights) in shard_claims
-            .iter()
-            .map(|c| (c.value, c.weights.iter().map(|&(o, w)| (o, S::<C>::from(w))).collect::<Vec<_>>()))
+        for (value, weights) in expanded
+            .into_iter()
             .chain(core::iter::once((jagged_value, jw)))
         {
             let pl: E<C> = builder.eval(power * last_coefficient);
@@ -707,7 +737,23 @@ mod tests {
     use zkm_pcs::whir::stacked::StackedWhirProof;
     use zkm_pcs::whir::stripes::interleave_multilinears_with_fixed_rate;
     use zkm_pcs::whir::zk::{commit_zk_whir_round, open_zk_whir_rounds, verify_zk_whir_rounds, zk_region, ZkJaggedInput};
-    use zkm_pcs::zk_mask::{claim_over_cells, LibraMask, ZkCellClaim};
+    use zkm_pcs::zk_mask::{claim_over_cells, ef_cell_weights, mask_claim_weights, LibraMask, ZkCellClaim};
+
+    /// A host claim in the shared shape: ef cells plus an optional `(offset, degree, ρ, point)` mask.
+    #[derive(Clone)]
+    struct HClaim {
+        value: EF,
+        cells: Vec<(usize, EF)>,
+        mask: Option<(usize, usize, EF, Vec<EF>)>,
+    }
+
+    fn expand(c: &HClaim) -> ZkCellClaim<EF> {
+        let mut weights: Vec<(usize, EF)> = c.cells.iter().flat_map(|&(o, w)| ef_cell_weights::<F, EF>(o, w)).collect();
+        if let Some((o, d, rho, pt)) = &c.mask {
+            weights.extend(mask_claim_weights::<F, EF>(*o, *d, pt, *rho));
+        }
+        ZkCellClaim { value: c.value, weights }
+    }
     use zkm_pcs::zk_p2::ZkPoseidon2Challenger;
     use zkm_pcs::{InnerChallenge, InnerVal};
     use zkm_recursion_compiler::config::InnerConfig;
@@ -776,7 +822,7 @@ mod tests {
         prep: JaggedWhirProverDataGeneric<JaggedMmcs>,
         main: JaggedWhirProverDataGeneric<JaggedMmcs>,
         point: Vec<EF>,
-        claims: Vec<ZkCellClaim<EF>>,
+        claims: Vec<HClaim>,
         jagged: ZkJaggedInput,
         proof: StackedWhirProof<F, EF, JaggedMmcs>,
     }
@@ -816,8 +862,19 @@ mod tests {
             .map(|(j, s)| ebp[j] * esp.iter().zip(s).map(|(&e, &v)| e * v).sum::<EF>())
             .sum();
         let region = zk_region(&main).to_vec();
-        let weights: Vec<(usize, EF)> = (0..4).map(|k| (600 + 7 * k, EF::from_u32(11 + k as u32))).collect();
-        let claims = vec![ZkCellClaim { value: claim_over_cells::<F, EF>(&weights, &region), weights }];
+        // cells only; a degree-4 mask (zerocheck) plus skip cells; a degree-5 mask (GKR)
+        let mk = |rng: &mut StdRng, cells: Vec<(usize, EF)>, mask: Option<(usize, usize, usize)>| {
+            let mask = mask.map(|(o, d, n)| (o, d, ef(rng), (0..n).map(|_| ef(rng)).collect::<Vec<EF>>()));
+            let mut c = HClaim { value: EF::ZERO, cells, mask };
+            c.value = claim_over_cells::<F, EF>(&expand(&c).weights, &region);
+            c
+        };
+        let claims = vec![
+            mk(&mut rng, (0..4).map(|k| (600 + 7 * k, EF::from_u32(11 + k as u32))).collect(), None),
+            mk(&mut rng, vec![(640, EF::from_u32(3)), (645, EF::from_u32(4))], Some((660, 4, 3))),
+            mk(&mut rng, vec![], Some((730, 5, 4))),
+        ];
+        let native_claims: Vec<ZkCellClaim<EF>> = claims.iter().map(expand).collect();
         let mask = LibraMask::<EF>::from_cells(&region[JAGGED_AT..JAGGED_AT + 320], 2);
         let (rho, w_at_z) = (EF::from_u32(1234), EF::from_u32(5678));
         let jagged = ZkJaggedInput {
@@ -830,7 +887,7 @@ mod tests {
         let proof = open_zk_whir_rounds::<Ch, JaggedMmcs, _, _>(
             &[&prep, &main],
             point.clone(),
-            &claims,
+            &native_claims,
             jagged,
             &mut Ch::new(),
             mmcs(),
@@ -854,7 +911,7 @@ mod tests {
             &[3 << LSH, 2 << LSH],
             &inst.point,
             &inst.proof,
-            &inst.claims,
+            &inst.claims.iter().map(expand).collect::<Vec<_>>(),
             inst.jagged,
             &mut Ch::new(),
         )
@@ -874,7 +931,8 @@ mod tests {
             .iter()
             .map(|c| ZkCellClaimVariable {
                 value: c.value.read(&mut builder),
-                weights: c.weights.iter().map(|&(o, w)| (o, w.read(&mut builder))).collect(),
+                cells: c.cells.iter().map(|&(o, w)| (o, w.read(&mut builder))).collect(),
+                mask: c.mask.as_ref().map(|(o, d, rho, pt)| (*o, *d, rho.read(&mut builder), pt.iter().map(|x| x.read(&mut builder)).collect())),
             })
             .collect();
         let jv = ZkJaggedInputVariable {
@@ -908,8 +966,14 @@ mod tests {
         }
         for c in &inst.claims {
             Witnessable::<InnerConfig>::write(&c.value, &mut ws);
-            for (_, w) in &c.weights {
+            for (_, w) in &c.cells {
                 Witnessable::<InnerConfig>::write(w, &mut ws);
+            }
+            if let Some((_, _, rho, pt)) = &c.mask {
+                Witnessable::<InnerConfig>::write(rho, &mut ws);
+                for x in pt {
+                    Witnessable::<InnerConfig>::write(x, &mut ws);
+                }
             }
         }
         for x in [&inst.jagged.rho, &inst.jagged.w_at_z, &inst.jagged.final_claim] {
@@ -1049,7 +1113,14 @@ mod tests {
             add(format!("disclosed {k}"), &move |m| m.proof.whir_proof.final_poly[k] += EF::ONE);
         }
         add("claim value".into(), &|m| m.claims[0].value += EF::ONE);
-        add("claim weight".into(), &|m| m.claims[0].weights[1].1 += EF::ONE);
+        add("claim cell".into(), &|m| m.claims[0].cells[1].1 += EF::ONE);
+        add("claim cell offset".into(), &|m| m.claims[1].cells[0].0 += 1);
+        add("zerocheck mask rho".into(), &|m| m.claims[1].mask.as_mut().unwrap().2 += EF::ONE);
+        add("zerocheck mask point".into(), &|m| m.claims[1].mask.as_mut().unwrap().3[2] += EF::ONE);
+        add("zerocheck mask degree".into(), &|m| m.claims[1].mask.as_mut().unwrap().1 = 5);
+        add("gkr mask degree".into(), &|m| m.claims[2].mask.as_mut().unwrap().1 = 4);
+        add("gkr mask offset".into(), &|m| m.claims[2].mask.as_mut().unwrap().0 += 5);
+        add("gkr claim value".into(), &|m| m.claims[2].value += EF::ONE);
         add("jagged final".into(), &|m| m.jagged.final_claim += EF::ONE);
         add("jagged rho".into(), &|m| m.jagged.rho += EF::ONE);
         add("jagged w".into(), &|m| m.jagged.w_at_z += EF::ONE);
