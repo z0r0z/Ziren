@@ -260,6 +260,37 @@ pub enum ZkJaggedRejection {
 /// The verifier of [`prove_jagged_rounds_zk`], the zk sibling of
 /// [`crate::jagged_pcs::jagged::verify_jagged_inner_generic`] (the commitment
 /// was observed by the shard prologue).
+/// Every input of one hiding WHIR opening, the transcript included, as `verify_jagged_inner_zk` hands them to
+/// [`crate::whir::zk::verify_zk_whir_rounds`]: the recursion circuit's tests replay a real proof's opening from it.
+#[derive(Clone)]
+pub struct ZkWhirCapture<Challenger, MT: p3_commit::Mmcs<JaggedVal>> {
+    pub mmcs: MT,
+    pub config: crate::whir::config::WhirConfig,
+    pub log_stacking_height: u32,
+    pub commitments: Vec<<MT as p3_commit::Mmcs<JaggedVal>>::Commitment>,
+    pub areas: Vec<usize>,
+    pub point: Vec<InnerChallenge>,
+    pub proof: crate::whir::stacked::StackedWhirProof<InnerVal, InnerChallenge, MT>,
+    pub shard_claims: Vec<ZkCellClaim<InnerChallenge>>,
+    pub jagged: crate::whir::zk::ZkJaggedInput,
+    pub challenger: Challenger,
+}
+
+std::thread_local! {
+    static ZK_WHIR_CAPTURE: core::cell::RefCell<Option<Option<alloc::boxed::Box<dyn core::any::Any>>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Arm the capture of the next hiding WHIR opening verified on this thread.
+pub fn zk_whir_capture_arm() {
+    ZK_WHIR_CAPTURE.with(|c| *c.borrow_mut() = Some(None));
+}
+
+/// The captured opening, if one was armed and reached (a [`ZkWhirCapture`]).
+pub fn zk_whir_capture_take() -> Option<alloc::boxed::Box<dyn core::any::Any>> {
+    ZK_WHIR_CAPTURE.with(|c| c.borrow_mut().take().flatten())
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Stage dumps for the EVM verifier's differential tests: `ZK_STAGES=<dir>` writes one JSON file per stage
 /// (extension elements as five canonical base coordinates). Off unless the variable is set.
@@ -311,7 +342,7 @@ pub fn verify_jagged_inner_zk<Challenger, MT>(
     layout: &ZkCellLayout,
 ) -> Result<(), ZkJaggedRejection>
 where
-    MT: p3_commit::Mmcs<JaggedVal, Commitment: Clone> + Clone,
+    MT: p3_commit::Mmcs<JaggedVal, Commitment: Clone> + Clone + 'static,
     Challenger: p3_challenger::FieldChallenger<JaggedVal>
         + p3_challenger::GrindingChallenger<Witness = JaggedVal>
         + Clone
@@ -408,6 +439,25 @@ where
         "{{\"z_star\":{},\"areas\":{:?},\"rho\":{},\"w_at_z\":{},\"final_claim\":{},\"jagged_offset\":{},\"blind_offset\":{}}}",
         zk_efs_json(&z_star), areas, zk_ef_json(&rho), zk_ef_json(&w_at_z), zk_ef_json(&final_claim), layout.jagged, layout.end
     ));
+    ZK_WHIR_CAPTURE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(slot) = c.as_mut() {
+            if slot.is_none() {
+                *slot = Some(alloc::boxed::Box::new(ZkWhirCapture::<Challenger, MT> {
+                    mmcs: mmcs.clone(),
+                    config: config.clone(),
+                    log_stacking_height: bundle.commit.log_stacking_height,
+                    commitments: commitments.clone(),
+                    areas: areas.clone(),
+                    point: z_star.clone(),
+                    proof: bundle.whir_proof.clone(),
+                    shard_claims: shard_claims.to_vec(),
+                    jagged: ZkJaggedInput { rho, w_at_z, jagged_offset: layout.jagged, blind_offset: layout.end, final_claim },
+                    challenger: challenger.clone(),
+                }));
+            }
+        }
+    });
     let whir_result = crate::whir::zk::verify_zk_whir_rounds::<Challenger, MT>(
         mmcs,
         config,

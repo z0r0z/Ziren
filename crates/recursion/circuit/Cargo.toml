@@ -63,3 +63,4 @@ test-artifacts = { workspace = true }
 default = ["native-gnark"]
 native-gnark = ["zkm-recursion-gnark-ffi/native"]
 debug = ["zkm-core-machine/debug", "zkm-pcs/test-harness-debug"]
+zk = ["zkm-pcs/zk"]
