@@ -6,7 +6,7 @@
 //! weight matrix (`random_rows_hide`, rank `2·DIM` of a `2·DIM × 2·DIM` matrix) is a nonzero determinant here,
 //! computed division-free (Samuelson–Berkowitz), so no pivot choice depends on values.
 
-use p3_air::Air;
+use p3_air::{Air, BaseAir};
 use p3_field::{Algebra, PrimeCharacteristicRing, TwoAdicField};
 use zkm_pcs::air::MachineAir;
 use zkm_pcs::shard_level::univariate_skip::{SKIP_BITS, SKIP_POLY_LEN, SKIP_SIZE};
@@ -26,6 +26,10 @@ use crate::{CircuitConfig, KoalaBearFriParametersVariable};
 type Sym<C> = SymbolicExt<<C as zkm_recursion_compiler::ir::Config>::F, <C as zkm_recursion_compiler::ir::Config>::EF>;
 
 pub use crate::logup_gkr_zk::ZkCellClaimVariable;
+
+fn sx<C: CircuitConfig>(e: Ext<C::F, C::EF>) -> Sym<C> {
+    e.into()
+}
 
 fn ev<C: CircuitConfig>(builder: &mut Builder<C>, e: Sym<C>) -> Sym<C> {
     let x: Ext<C::F, C::EF> = builder.eval(e);
@@ -222,7 +226,7 @@ where
         assert_eq!(opening.degree.len(), n + 1, "degree bits");
         for (i, d) in opening.degree.iter().enumerate() {
             let bit = (hc >> (n - i)) & 1;
-            builder.assert_ext_eq(*d, Sym::<C>::from(C::EF::from(C::F::from_usize(bit))));
+            builder.assert_ext_eq(*d, if bit == 1 { Sym::<C>::ONE } else { Sym::<C>::ZERO });
         }
         builder.assert_ext_eq(opening.local_cumulative_sum, Sym::<C>::ZERO);
     }
@@ -244,7 +248,7 @@ where
         assert!(main_full.len() + prep_full.len() <= max_elements, "GKR opening wider than every chip");
         let mut m = Sym::<C>::ZERO;
         for (o, p) in main_full.iter().chain(prep_full.iter()).zip(beta_powers.iter()) {
-            m += Sym::<C>::from(*o) * *p;
+            m += sx::<C>(*o) * *p;
         }
         claimed = ev(builder, claimed * lambda_s + m);
     }
@@ -283,7 +287,7 @@ where
         .into();
         let mut batch = Sym::<C>::ZERO;
         for (o, p) in opening.main.local.iter().chain(opening.preprocessed.local.iter()).zip(beta_powers.iter()) {
-            batch += Sym::<C>::from(*o) * *p;
+            batch += sx::<C>(*o) * *p;
         }
         // CutWeight::eval_at
         let full = h / SKIP_SIZE;
@@ -319,7 +323,7 @@ where
         let w = if j % SKIP_SIZE == 0 { power - one } else { power };
         cells.push((layout.zerocheck_skip + (j - 1) * dim, builder.eval(rho_s * w)));
     }
-    let value: Ext<C::F, C::EF> = builder.eval(Sym::<C>::from(zerocheck_proof.point_and_eval.1) - rlc_eval);
+    let value: Ext<C::F, C::EF> = builder.eval(sx::<C>(zerocheck_proof.point_and_eval.1) - rlc_eval);
     let z_hi_ext: Vec<Ext<C::F, C::EF>> = zerocheck_proof.point_and_eval.0[..n - SKIP_BITS].to_vec();
     ZkCellClaimVariable { value, cells, mask: Some((layout.zerocheck, ZEROCHECK_MASK_DEGREE, rho, z_hi_ext)) }
 }

@@ -18,7 +18,8 @@ use std::sync::Arc;
 use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing};
 use zkm_pcs::koala_bear_poseidon2::KoalaBearPoseidon2;
 use zkm_pcs::zk_mask::ZkCellLayout;
-use zkm_pcs::{InnerChallenge, InnerVal, MachineChip};
+use p3_air::BaseAir;
+use zkm_pcs::{InnerChallenge, InnerVal, MachineAir, MachineChip};
 use zkm_recursion_compiler::circuit::{AsmCompiler, AsmConfig};
 use zkm_recursion_compiler::config::InnerConfig;
 use zkm_recursion_compiler::ir::{Builder, Ext, Felt, SymbolicExt};
@@ -105,13 +106,6 @@ fn load(dir: &std::path::Path, file: &str) -> J {
     serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap()
 }
 
-/// The zk shrink machine's chips in name order (the shard's order).
-fn shrink_chips() -> Vec<MachineChip<SC, A>> {
-    let machine = A::shrink_machine(SC::default());
-    let mut chips: Vec<MachineChip<SC, A>> = machine.chips().to_vec();
-    chips.sort_by_key(|c| c.name());
-    chips
-}
 
 fn panic_msg(e: &Box<dyn std::any::Any + Send>) -> String {
     e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
@@ -136,14 +130,17 @@ fn replay(v: &J, check: bool) -> ReplayChallenger {
 
 /// The zerocheck stage on `v` (zc.json); `shape` the genuine vectors (heights). `check`: observations and the native claim.
 fn run_zc(v: &J, shape: &J, check: bool) -> Result<(), String> {
-    let chips = shrink_chips();
-    let chip_refs: Vec<&MachineChip<SC, A>> = chips.iter().collect();
+    // the zk shrink machine; its chips in name order are the shard's
+    let machine = A::shrink_machine(SC::default());
+    let mut chip_refs: Vec<&MachineChip<SC, A>> = machine.chips().iter().collect();
+    chip_refs.sort_by_key(|c| c.name());
+    let chips = &chip_refs;
     let names: Vec<String> = chips.iter().map(|c| c.name()).collect();
     let n = shape["max_log_row_count"].as_u64().unwrap() as usize;
     let heights = us(&shape["heights"]);
-    let constrained: Vec<usize> = heights.iter().zip(&chips).map(|(&h, c)| if c.width() == 0 { h } else { h - 10 }).collect();
-    let i_vars = crate::logup_gkr_zk::num_interaction_variables(&chip_refs);
-    let layout = ZkCellLayout::for_shard(EF::DIMENSION, n, i_vars);
+    let constrained: Vec<usize> = heights.iter().zip(chips.iter()).map(|(&h, c)| if c.width() == 0 { h } else { h - 10 }).collect();
+    let i_vars = crate::logup_gkr_zk::num_interaction_variables::<SC, A>(&chip_refs);
+    let layout = ZkCellLayout::for_shard(<EF as BasedVectorSpace<F>>::DIMENSION, n, i_vars);
 
     let zc = psp(&v["zerocheck"]);
     let gkr = LogUpEvaluations {
@@ -215,7 +212,7 @@ fn run_zc(v: &J, shape: &J, check: bool) -> Result<(), String> {
             let mut acc: BTreeMap<usize, SymbolicExt<F, EF>> = BTreeMap::new();
             for &(o, w) in &claim.cells {
                 for l in 0..5 {
-                    *acc.entry(o + l).or_insert(SymbolicExt::ZERO) += SymbolicExt::from(w) * basis(l);
+                    *acc.entry(o + l).or_insert(SymbolicExt::ZERO) += SymbolicExt::<F, EF>::from(w) * basis(l);
                 }
             }
             let (offset, degree, rho, point) = claim.mask.as_ref().expect("the zerocheck claim has a mask");
@@ -224,8 +221,8 @@ fn run_zc(v: &J, shape: &J, check: bool) -> Result<(), String> {
             for z in point {
                 let mut power: SymbolicExt<F, EF> = SymbolicExt::ONE;
                 for _ in 0..*degree {
-                    power = power * SymbolicExt::from(*z);
-                    let w = (power - SymbolicExt::from(EF::from(half))) * SymbolicExt::from(*rho);
+                    power = power * SymbolicExt::<F, EF>::from(*z);
+                    let w = (power - SymbolicExt::<F, EF>::from(half)) * SymbolicExt::<F, EF>::from(*rho);
                     for l in 0..5 {
                         *acc.entry(at).or_insert(SymbolicExt::ZERO) += w * basis(l);
                         at += 1;
@@ -344,18 +341,20 @@ fn genuine_proof2() {
     genuine("proof2");
 }
 
-/// A changed challenge (the proof is then inconsistent with its transcript) must fail, in both stages.
+/// A changed challenge (the proof is then inconsistent with its transcript) must fail, in both stages. Not every
+/// challenge feeds a check of its own stage: the zerocheck's α and ρ and the jagged layer's ρ_J only shape the claims
+/// the hiding opening checks, so those are left out.
 #[test]
 fn wrong_challenge_fails() {
     let dir = data_dir("proof1");
     let zc = load(&dir, "zc.json");
-    for i in [0usize, 3, 4, 10, 20] {
+    for i in [1usize, 2, 4, 10, 20] {
         let mut m = zc.clone();
         m["challenges"][i][0] = J::from((m["challenges"][i][0].as_u64().unwrap() + 1) % 0x7f00_0001);
         assert!(run_zc(&m, &zc, false).is_err(), "zerocheck challenge {i}");
     }
     let jg = load(&dir, "jagged.json");
-    for i in [0usize, 9, 10, 40, 83] {
+    for i in [0usize, 8, 10, 40, 83] {
         let mut m = jg.clone();
         m["challenges"][i][0] = J::from((m["challenges"][i][0].as_u64().unwrap() + 1) % 0x7f00_0001);
         assert!(run_jagged(&m, &jg, false).is_err(), "jagged challenge {i}");
