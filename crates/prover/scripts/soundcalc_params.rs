@@ -12,6 +12,10 @@
 //!
 //! Run:
 //!   cargo run --release -p zkm-prover --bin soundcalc_params
+//!
+//! With `--features zk` it also prints the zero-knowledge compact shrink: its
+//! machine, its schedule at the zk rates, its hiding budgets and the error
+//! terms its masks add, and exits non-zero when one of them misses the target.
 
 use p3_air::BaseAir;
 use zkm_core_machine::mips::MipsAir;
@@ -231,4 +235,78 @@ fn main() {
     );
     println!("core_dense_batch = {}   # preprocessed + main stripes", prep_stripes + main_stripes);
     println!("compress_dense_batch = {}", (pins.prep.area + pins.main.area) / stripe);
+
+    #[cfg(feature = "zk")]
+    zk_compact_shrink_census();
+}
+
+/// The zero-knowledge compact shrink: the shrink machine, the zk compact
+/// schedule with every query phase at the rate its hiding oracle has, the
+/// hiding budgets ([`zkm_pcs::zk_budget::ZkBudget`]) and the error terms the
+/// masks add ([`zkm_pcs::zk_budget::ZkErrors`]), for the largest shard the
+/// verifier admits (every chip at the full row cube).  Panics, so the census
+/// exits non-zero, when a budget does not hold, a query or folding phase or
+/// the mask error falls below the per-component target, or the simulation
+/// error is above `2^-128`.
+#[cfg(feature = "zk")]
+fn zk_compact_shrink_census() {
+    use zkm_pcs::zk_budget::{ZkBudget, ZkErrors};
+    type Zk = zkm_pcs::ZkCompactShrink<zkm_pcs::Keccak256Suite>;
+
+    let machine = zkm_prover::ShrinkAir::<Val<Zk>>::shrink_machine(Zk::default());
+    machine_params("zk_compact_shrink", &machine);
+    let lsh = zkm_pcs::jagged_pcs::DEFAULT_LOG_STACKING_HEIGHT as usize;
+    let params = zkm_pcs::whir::zk::zk_compact_parameters();
+    let config = zkm_pcs::whir::zk::zk_compact_whir_config(lsh);
+    let log_rows = machine.max_log_row_count();
+    let chips: Vec<_> = machine.chips().iter().collect();
+    let interaction_variables = zkm_pcs::shard_level::zk::num_interaction_variables(&chips);
+    let layout = zkm_pcs::zk_mask::ZkCellLayout::for_shard(
+        zkm_pcs::whir::zk::EF_DIM,
+        log_rows,
+        interaction_variables,
+    );
+    let stripes_of = |columns: usize| {
+        zkm_pcs::jagged::committed_dense_len(columns << log_rows, lsh) >> lsh
+    };
+    let main_stripes = stripes_of(chips.iter().map(|chip| BaseAir::width(&chip.air)).sum());
+    let prep_stripes = stripes_of(chips.iter().map(|chip| chip.preprocessed_width()).sum());
+    let budget =
+        ZkBudget::for_schedule(&config, lsh, &layout, main_stripes, main_stripes + prep_stripes);
+    whir_schedule(
+        "zk_compact_shrink",
+        &config,
+        lsh,
+        &format!("johnson_m{} at each hiding oracle's rate", params.johnson_m),
+        |oracle, _| {
+            zkm_pcs::whir::zk::bits_per_query_johnson_at(
+                budget.stages[oracle].log_inv_rate,
+                params.johnson_m,
+            )
+        },
+    );
+    print!("{budget}");
+    let errors = ZkErrors::new(&budget, &layout, interaction_variables);
+    print!("{errors}");
+    println!("interaction_variables = {interaction_variables}");
+    println!("zk_target_bits = {}", params.component_target_bits);
+
+    let violations = budget.violations();
+    assert!(violations.is_empty(), "zk compact shrink: budgets that do not hold: {violations:?}");
+    assert!(
+        errors.soundness_bits as f64 >= params.component_target_bits,
+        "zk compact shrink: the masks' soundness error is 2^-{} > 2^-{}",
+        errors.soundness_bits,
+        params.component_target_bits
+    );
+    assert!(
+        errors.simulation_bits >= 128,
+        "zk compact shrink: the simulation error is 2^-{} > 2^-128",
+        errors.simulation_bits
+    );
+    assert!(
+        layout.blinds(main_stripes + prep_stripes).is_some(),
+        "zk compact shrink: the stripe blinds of the largest shard do not fit the mask region"
+    );
+    println!("zk_census = \"holds\"");
 }
