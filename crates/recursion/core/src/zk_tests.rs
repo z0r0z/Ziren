@@ -332,3 +332,256 @@ fn random_rows_violate_the_air() {
     );
     assert_ne!(value, EF::ZERO, "a uniform row violates the permutation's constraints");
 }
+
+/// Solve `B·x = t` over `F`, or `None` when `t` is outside `B`'s column
+/// space (`rank(B) < rank([B | t])`).
+#[cfg(feature = "zk-test-hooks")]
+fn solve(b: &[Vec<F>], t: &[F]) -> Option<Vec<F>> {
+    use p3_field::Field;
+    let n = b[0].len();
+    let mut m: Vec<Vec<F>> =
+        b.iter().zip(t).map(|(row, &v)| row.iter().copied().chain(once(v)).collect()).collect();
+    let mut pivots = Vec::new();
+    for c in 0..n {
+        let r = pivots.len();
+        let Some(p) = (r..m.len()).find(|&i| m[i][c] != F::ZERO) else { continue };
+        m.swap(r, p);
+        let inv = m[r][c].inverse();
+        m[r].iter_mut().for_each(|v| *v *= inv);
+        let pivot = m[r].clone();
+        for (i, row) in m.iter_mut().enumerate() {
+            if i != r && row[c] != F::ZERO {
+                let f = row[c];
+                row.iter_mut().zip(&pivot).for_each(|(v, &p)| *v -= f * p);
+            }
+        }
+        pivots.push(c);
+    }
+    if m[pivots.len()..].iter().any(|row| row[n] != F::ZERO) {
+        return None;
+    }
+    let mut x = vec![F::ZERO; n];
+    for (i, &c) in pivots.iter().enumerate() {
+        x[c] = m[i][n];
+    }
+    Some(x)
+}
+
+/// The linear-leakage test (feature `zk-test-hooks`): under fixed
+/// challenges and fixed prover randomness, prove one statement with two
+/// witnesses (hints `3 + 9` and `5 + 7`) and check that every linear
+/// functional of the trace the proof reveals is consistent with both.
+///
+/// Each main column's openings at the GKR point `ζ` and at the zerocheck
+/// point `z*` are `A·w + B·r` over the real cells `w` and the random cells
+/// `r`, with `B` the `2·DIM × R` weights of the random rows.  The first
+/// proof's view is consistent with the second witness iff `rank(B) =
+/// rank([B | O₁ − A·w₂])`; the test solves both systems, checks that the
+/// first one returns exactly the random rows the prover drew, and records
+/// the rows the second one forces.  The preprocessed openings and the public
+/// values are identical, the reduction sends no dense value (`q_at_z = 0`)
+/// and the stripe values carry fresh blinds.
+///
+/// Negative control: the dense polynomial's value at the jagged point
+/// differs between `(w₁, r₁)` and `(w₂, r₂')`, so a proof that sent `q(z*)`
+/// (review item 2) would be inconsistent with the second witness and this
+/// test would catch it.
+#[cfg(feature = "zk-test-hooks")]
+#[test]
+fn zk_linear_leakage_two_witnesses() {
+    use p3_matrix::dense::RowMajorMatrix;
+    use rand::{rngs::StdRng, SeedableRng};
+    use zkm_pcs::air::MachineAir;
+    use zkm_pcs::shard_level::zk::{
+        append_random_rows, base_rank, random_row_matrix, skip_row_weight, zk_random_rows,
+    };
+    use zkm_pcs::shrink::{fixed::set_fixed_seed, ZkCompactShrinkFixed};
+    use zkm_pcs::whir::mle::Mle;
+    type FixedSC = ZkCompactShrinkFixed<Keccak256Suite>;
+    type FixedBundle =
+        zkm_pcs::jagged_pcs::jagged::JaggedPcsProofGeneric<CompactMmcs<Keccak256Suite>>;
+    const CHALLENGE_SEED: u64 = 0x51de;
+    const PROVER_SEED: u64 = 0xfeed;
+    let dim = <EF as BasedVectorSpace<F>>::DIMENSION;
+    let rows = zk_random_rows::<F, EF>();
+    let witnesses = [[3u32, 9], [5, 7]];
+
+    let prover = CpuProver::<FixedSC, A>::new(A::shrink_machine(FixedSC::default()));
+    let program = hinted_program(127);
+    let (pk, vk) = prover.setup(&program);
+    let proofs = witnesses.map(|witness| {
+        set_fixed_seed(CHALLENGE_SEED);
+        zkm_pcs::zk_rng::set_seed(Some(PROVER_SEED));
+        let mut challenger = prover.machine().config().challenger();
+        let proof = prover
+            .prove(&pk, vec![record(&program, witness)], &mut challenger, ZKMCoreOpts::default())
+            .unwrap();
+        zkm_pcs::zk_rng::set_seed(None);
+        let mut challenger = prover.machine().config().challenger();
+        prover.machine().verify(&vk, &proof, &mut challenger).expect("a fixed-challenge proof verifies");
+        proof
+    });
+    let (j1, j2) =
+        (&proofs[0].shard_proofs[0].jagged_shard_proof, &proofs[1].shard_proofs[0].jagged_shard_proof);
+    assert_eq!(proofs[0].shard_proofs[0].public_values, proofs[1].shard_proofs[0].public_values);
+    assert_eq!(j1.chip_heights, j2.chip_heights, "one shape");
+    let zeta = j1.logup_gkr_proof.logup_evaluations.point.clone();
+    let z_star = j1.zerocheck_proof.point_and_eval.0.clone();
+    assert_eq!(zeta, j2.logup_gkr_proof.logup_evaluations.point, "fixed challenges");
+    assert_eq!(z_star, j2.zerocheck_proof.point_and_eval.0, "fixed challenges");
+
+    let traces = witnesses.map(|w| prover.generate_traces(&record(&program, w)).unwrap());
+    // The random rows the first proof carries: the prover's first draw.
+    let drawn = {
+        let mut t = traces[0].clone();
+        zkm_pcs::pad_to_global_family(prover.machine(), &mut t);
+        append_random_rows(prover.machine().chips(), t, rows, &mut StdRng::seed_from_u64(PROVER_SEED))
+    };
+    let eq_lsb_at = |point: &[EF], row: usize| -> EF {
+        point.iter().enumerate().fold(EF::ONE, |acc, (i, &x)| {
+            acc * if (row >> i) & 1 == 1 { x } else { EF::ONE - x }
+        })
+    };
+    let coords = |e: EF| e.as_basis_coefficients_slice().to_vec();
+
+    let chips: Vec<_> = prover.machine().shard_chips_named(&j1.chip_heights).collect();
+    assert_eq!(chips.len(), j1.opened_values.chips.len());
+    // Per chip, the random cells (row-major, `R × width`) the first proof's
+    // openings force for each witness.
+    let mut forced: std::collections::BTreeMap<String, [Vec<F>; 2]> = Default::default();
+    let (mut columns, mut witness_chips, mut violating_chips) = (0usize, 0usize, 0usize);
+    for (i, chip) in chips.iter().enumerate() {
+        let name = chip.name();
+        let (o1, o2) = (&j1.opened_values.chips[i], &j2.opened_values.chips[i]);
+        let g1 = &j1.logup_gkr_proof.logup_evaluations.chip_openings[&name];
+        let g2 = &j2.logup_gkr_proof.logup_evaluations.chip_openings[&name];
+        assert_eq!(o1.preprocessed.local, o2.preprocessed.local, "{name}: preprocessed at z*");
+        assert_eq!(
+            g1.preprocessed_trace_evaluations_full, g2.preprocessed_trace_evaluations_full,
+            "{name}: preprocessed at ζ"
+        );
+        let width = o1.main.local.len();
+        if width == 0 {
+            continue;
+        }
+        let h = j1.chip_heights[&name] - rows;
+        let real: Vec<Vec<F>> = traces
+            .iter()
+            .map(|t| {
+                let pm = &t[&name];
+                assert_eq!((pm.num_polynomials(), pm.num_real_entries()), (width, h), "{name}");
+                pm.inner().as_ref().unwrap().guts().as_slice().to_vec()
+            })
+            .collect();
+        let drawn_rows = drawn[&name].inner().as_ref().unwrap().guts().as_slice()[h * width..].to_vec();
+        assert_eq!(drawn_rows.len(), rows * width);
+        let b = random_row_matrix::<F, EF>(&zeta, &z_star, h, rows);
+        assert_eq!(base_rank(b.clone(), rows), 2 * dim, "{name}: the random rows hide its openings");
+        let eq_zeta: Vec<EF> = (0..h).map(|row| eq_lsb_at(&zeta, row)).collect();
+        let eq_z: Vec<EF> = (0..h).map(|row| skip_row_weight::<F, EF>(&z_star, row)).collect();
+        let main_at_zeta = g1.main_trace_evaluations_full.as_ref().unwrap();
+        let mut cells = [vec![F::ZERO; rows * width], vec![F::ZERO; rows * width]];
+        for k in 0..width {
+            for (which, w) in real.iter().enumerate() {
+                let (a, z) = (0..h).fold((EF::ZERO, EF::ZERO), |(a, z), row| {
+                    let v = w[row * width + k];
+                    (a + eq_zeta[row] * v, z + eq_z[row] * v)
+                });
+                let target: Vec<F> = coords(main_at_zeta[k] - a)
+                    .into_iter()
+                    .chain(coords(o1.main.local[k] - z))
+                    .collect();
+                let r = solve(&b, &target).unwrap_or_else(|| {
+                    panic!("{name} column {k}: the first proof is inconsistent with witness {which}")
+                });
+                for (j, v) in r.into_iter().enumerate() {
+                    cells[which][j * width + k] = v;
+                }
+            }
+            columns += 1;
+        }
+        assert!(cells[0] == drawn_rows, "{name}: the openings determine the drawn random rows");
+        // The proof verified with these rows past the constrained height.
+        let alpha = EF::from_basis_coefficients_fn(|i| F::from_u32(17 + i as u32));
+        let prep_width = p3_air::BaseAir::<F>::preprocessed_width(*chip);
+        violating_chips += usize::from(
+            zkm_pcs::shard_level::zerocheck_poly::eval_air_constraints_at_row::<F, F, EF, A>(
+                chip,
+                alpha,
+                &proofs[0].shard_proofs[0].public_values,
+                &vec![F::ZERO; prep_width],
+                &drawn_rows[..width],
+            ) != EF::ZERO,
+        );
+        // A chip the witnesses do not touch needs the same random rows.
+        assert_eq!(real[0] != real[1], cells[0] != cells[1], "{name}: forced random rows");
+        witness_chips += usize::from(real[0] != real[1]);
+        forced.insert(name, cells);
+    }
+    assert!(columns > 0 && witness_chips > 0);
+    assert!(violating_chips > 0, "the accepted proof's random rows violate the AIR");
+
+    let bundle_of = |j: &zkm_pcs::shard_level::shard_proof::JaggedShardProof<F, EF>| match &j
+        .evaluation_proof
+    {
+        EvaluationProof::Bytes(bytes) => FixedBundle::from_bytes(bytes).expect("a bundle"),
+        _ => panic!("the zk ring opens to bytes"),
+    };
+    let (b1, b2) = (bundle_of(j1), bundle_of(j2));
+    assert_eq!(b1.reduction.q_at_z, EF::ZERO, "the reduction sends no dense value");
+    assert_eq!(b2.reduction.q_at_z, EF::ZERO, "the reduction sends no dense value");
+    assert_eq!(b1.reduction.eval_point, b2.reduction.eval_point, "fixed challenges");
+    assert_eq!(b1.y_per_chip.len(), b2.y_per_chip.len());
+    assert_eq!(
+        b1.whir_proof.batch_evaluations[0].len(),
+        b2.whir_proof.batch_evaluations[0].len(),
+        "one blinded value per stripe"
+    );
+
+    // Negative control: the main round's share of `q(z*)` for `(w₁, r₁)` and
+    // for `(w₂, r₂')`; the preprocessed share is common to both.
+    let q_main = |which: usize| -> EF {
+        let mut t = traces[which].clone();
+        zkm_pcs::pad_to_global_family(prover.machine(), &mut t);
+        let views: Vec<zkm_pcs::jagged_pcs::jagged::ChipTraceView> = t
+            .iter()
+            .map(|(name, pm)| {
+                let width = pm.num_polynomials();
+                let pm = match (forced.get(name), pm.inner().as_ref()) {
+                    (Some(cells), Some(mle)) if width > 0 => {
+                        let mut values = mle.guts().as_slice().to_vec();
+                        values.extend_from_slice(&cells[which]);
+                        zkm_pcs::multilinear::PaddedMle::padded_with_zeros(
+                            Arc::new(Mle::from_row_major(RowMajorMatrix::new(values, width))),
+                            pm.num_variables(),
+                        )
+                    }
+                    _ => pm.clone(),
+                };
+                (name.clone(), pm)
+            })
+            .collect();
+        let input = zkm_pcs::jagged_commit_input(&views, None);
+        let counts: Vec<(usize, usize)> =
+            input.packing.chip_infos.iter().map(|ci| (ci.row_count, ci.column_count)).collect();
+        assert_eq!(Some(&counts), b1.packing.round_counts.last(), "the main round's geometry");
+        let dense = zkm_pcs::whir::stripes::dense_from_interleaved_mles::<F>(
+            &input.interleaved_mles,
+            input.area,
+        );
+        let base = b1.packing.total_values - input.area;
+        let mut full = vec![F::ZERO; 1usize << b1.packing.log_dense_size];
+        full[base..base + input.area].copy_from_slice(&dense[..input.area]);
+        Mle::from_values(full).eval_at(&b1.reduction.eval_point)[0]
+    };
+    let (q1, q2) = (q_main(0), q_main(1));
+    assert_ne!(q1, q2, "a proof that sent q(z*) would be inconsistent with the second witness");
+    eprintln!(
+        "linear leakage: {columns} main columns in {} chips ({witness_chips} touched by the \
+         witness, {violating_chips} whose accepted random rows violate the AIR) consistent with \
+         both witnesses (rank 2·DIM = {}), q_at_z = 0, public values equal; control: q(z*) \
+         differs",
+        forced.len(),
+        2 * dim
+    );
+}
