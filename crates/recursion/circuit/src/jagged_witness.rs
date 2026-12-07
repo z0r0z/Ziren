@@ -162,12 +162,14 @@ where
     type WitnessVariable = LogUpEvaluations<Ext<C::F, C::EF>>;
 
     fn read(&self, builder: &mut Builder<C>) -> Self::WitnessVariable {
+        // `write` puts the point first: read it first.
+        let point = self.point.read(builder);
         let chip_openings: BTreeMap<String, ChipEvaluation<Ext<C::F, C::EF>>> = self
             .chip_openings
             .iter()
             .map(|(name, eval)| (name.clone(), eval.read(builder)))
             .collect();
-        LogUpEvaluations { point: self.point.read(builder), chip_openings }
+        LogUpEvaluations { point, chip_openings }
     }
 
     fn write(&self, witness: &mut impl WitnessWriter<C>) {

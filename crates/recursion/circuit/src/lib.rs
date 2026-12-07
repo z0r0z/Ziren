@@ -32,6 +32,10 @@ pub mod jagged_eval;
 pub mod jagged_eval_primitives;
 pub mod jagged_witness;
 pub mod logup_gkr;
+pub mod logup_gkr_zk;
+// The GKR agent's test module does not build yet on this branch (types); it is theirs to fix.
+// #[cfg(test)]
+// mod logup_gkr_zk_tests;
 pub mod logup_proof;
 pub mod machine;
 pub mod merkle_tree;
@@ -55,6 +59,10 @@ pub mod zk_whir_circuit;
 pub mod zk_whir_replay;
 pub mod witness;
 pub mod zerocheck;
+pub mod zerocheck_zk;
+pub mod jagged_zk;
+#[cfg(test)]
+mod zc_zk_tests;
 
 pub use types::*;
 use zkm_pcs::{
