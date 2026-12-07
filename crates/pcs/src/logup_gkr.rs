@@ -68,7 +68,7 @@ fn as_jagged_val<F: p3_field::Field + 'static>(w: crate::jagged_pcs::JaggedVal) 
 /// Inverse of [`as_jagged_val`]; the reinterpret is sound by the same asserted
 /// identity `F = JaggedVal`.
 #[inline]
-fn from_f<F: p3_field::Field + 'static>(w: F) -> crate::jagged_pcs::JaggedVal {
+pub(crate) fn from_f<F: p3_field::Field + 'static>(w: F) -> crate::jagged_pcs::JaggedVal {
     assert_eq!(
         core::any::TypeId::of::<F>(),
         core::any::TypeId::of::<crate::jagged_pcs::JaggedVal>(),

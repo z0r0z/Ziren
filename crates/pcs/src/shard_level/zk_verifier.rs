@@ -74,6 +74,7 @@ where
             got: proof.opened_values.chips.len(),
         });
     }
+    check_canonical_shard::<SC, A>(chips, proof, max_log_row_count).map_err(zk)?;
     let layout_rounds = super::round_layout::TraceRoundLayout::for_rounds(chips, preceding_rounds);
     if !layout_rounds.preceding().is_empty() {
         return Err(zk("the machine splits a global round".into()));
@@ -223,6 +224,64 @@ where
     Ok(Challenge::<SC>::ZERO)
 }
 
+/// One accepted encoding per zk shard: every field of the shard proof that no
+/// zk check reads holds the one value the honest prover writes (or is
+/// derived from fields the checks read), so that two accepted proofs of one
+/// statement differ only where the prover's randomness enters the checked
+/// transcript.  The honest values are
+/// [`super::prover::build_opened_values`]'s and
+/// [`super::prover::assemble_jagged_shard_proof_with_global`]'s for a bundle
+/// carried as bytes: no `next` rows, no permutation openings, one quotient
+/// entry (the height bits, checked against the observed height below), a zero
+/// cumulative sum, `log_degree = ceil(log2(height))`, the main original
+/// commitment equal to the main commitment, a zero preprocessed original
+/// commitment and empty row, padding and preprocessed counts.  The heights
+/// name exactly the shard's chips: the machine selects the shard's chips by
+/// the names it knows, so an unknown name would otherwise be skipped.
+fn check_canonical_shard<SC, A>(
+    chips: &[&Chip<Val<SC>, A>],
+    proof: &JaggedShardProof<Val<SC>, Challenge<SC>>,
+    max_log_row_count: usize,
+) -> Result<(), String>
+where
+    SC: StarkGenericConfig,
+    A: MachineAir<Val<SC>>,
+{
+    if proof.chip_heights.len() != chips.len()
+        || chips.iter().any(|c| !proof.chip_heights.contains_key(c.name().as_str()))
+    {
+        return Err("the heights name a chip the machine does not have".into());
+    }
+    for (chip, o) in chips.iter().zip(proof.opened_values.chips.iter()) {
+        let name = chip.name();
+        let h = proof.chip_heights.get(name.as_str()).copied().unwrap_or(0);
+        if h > 1usize << max_log_row_count {
+            return Err(alloc::format!("chip '{name}': height {h} is above the row cube"));
+        }
+        let log_degree = if h <= 1 { 0 } else { (h - 1).next_power_of_two().trailing_zeros() as usize };
+        if !o.preprocessed.next.is_empty()
+            || !o.main.next.is_empty()
+            || !o.permutation.local.is_empty()
+            || !o.permutation.next.is_empty()
+            || o.quotient.len() != 1
+            || o.local_cumulative_sum != Challenge::<SC>::ZERO
+            || o.log_degree != log_degree
+        {
+            return Err(alloc::format!("chip '{name}': an opening field no check reads is not empty"));
+        }
+    }
+    if proof.main_original_commitment != proof.main_commitment
+        || proof.preprocessed_original_commitment != [Val::<SC>::ZERO; 8]
+        || !proof.row_counts.is_empty()
+        || !proof.padding_column_counts.is_empty()
+        || !proof.preprocessed_row_counts.is_empty()
+        || !proof.padding_row_heights.is_empty()
+    {
+        return Err("a derived field is not the one the opening determines".into());
+    }
+    Ok(())
+}
+
 /// The jagged opening of a zk shard: main's compact-ring geometry checks on
 /// the decoded bundle, then [`crate::jagged_zk::verify_jagged_inner_zk`].
 fn verify_zk_opening<SC, A>(
@@ -263,6 +322,19 @@ where
             bytes,
         )
         .ok_or_else(|| fail(alloc::format!("bundle deserialize failed ({} bytes)", bytes.len())))?;
+    // One encoding: the bytes are the bundle's own encoding, so no trailing
+    // bytes, no wider integer forms and no map-for-array layouts.
+    if bundle.to_bytes() != *bytes {
+        return Err(fail("the bundle bytes are not its canonical encoding".into()));
+    }
+    // The commit's shape is the one dense column of the committed area
+    // (`config::jagged_commit_input`); no check reads it otherwise.
+    {
+        let a = bundle.commit.area.max(1);
+        if bundle.commit.chip_dims != [(1usize, a.next_power_of_two().trailing_zeros())] {
+            return Err(fail("the commit's shape is not its area's".into()));
+        }
+    }
     {
         let projected = <SC as crate::WhirRing>::digest_felts(&bundle.commit.original_commitment);
         let projected_val: [Val<SC>; 8] = unsafe {

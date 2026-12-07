@@ -78,6 +78,14 @@ impl<SC: StarkGenericConfig, A: MachineAir<Val<SC>>> Verifier<SC, A> {
                     .to_string(),
             ));
         }
+        // A zk shard has no global round, so no lane of the global hash
+        // chain: the lane is zero, its one encoding.
+        #[cfg(feature = "zk")]
+        if crate::shard_level::zk::ring_has_random_rows::<SC>() && proof.global_chain_lane != 0 {
+            return Err(VerificationError::JaggedShardVerifier(
+                "zk shard: a zk shard names no lane of the global hash chain".to_string(),
+            ));
+        }
         let shard_verifier =
             crate::shard_level::verifier::JaggedShardVerifier::with_params(max_log_row_count);
         let num_pv_elts = proof.public_values.len();

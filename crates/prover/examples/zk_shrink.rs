@@ -121,6 +121,25 @@ fn main() -> anyhow::Result<()> {
         verify_time
     );
     eprintln!("== zk shrink key id {}", hex::encode(trusted.id()));
+    {
+        use zkm_prover::shrink::zk::decode_zk_shrink_strict;
+        let t3 = Instant::now();
+        let again = decode_zk_shrink_strict::<Keccak256Suite>(&zk_bytes)
+            .map_err(|e| anyhow::anyhow!("strict decode: {e}"))?;
+        prover
+            .verify_zk_shrink_with::<Keccak256Suite>(&again, &vk, &trusted, &public_values)
+            .map_err(|e| anyhow::anyhow!("zk shrink after the strict decode: {e:?}"))?;
+        let mut longer = zk_bytes.clone();
+        longer.push(0);
+        anyhow::ensure!(
+            decode_zk_shrink_strict::<Keccak256Suite>(&longer).is_err(),
+            "the strict decoder took a trailing byte"
+        );
+        eprintln!(
+            "== strict decode + native zk verification passed in {:.1?}; a trailing byte is refused",
+            t3.elapsed()
+        );
+    }
     std::fs::write(out.join("zk_shrink.bin"), &zk_bytes)?;
     std::fs::write(out.join("application_vk.bin"), bincode::serialize(&vk)?)?;
     std::fs::write(out.join("public_values.bin"), bincode::serialize(&public_values)?)?;

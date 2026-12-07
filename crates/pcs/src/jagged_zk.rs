@@ -311,6 +311,9 @@ where
             "the jagged reduction's mask challenge is zero".into(),
         ));
     }
+    if bundle.packing.log_dense_size != packing.log_dense_size() {
+        return Err(invalid("the packing's dense size is not its total's"));
+    }
     if packing.log_dense_size() > ZK_MASK_MAX_VARS {
         return Err(invalid("the reduction is wider than the jagged mask"));
     }
@@ -324,13 +327,17 @@ where
         challenger,
     )
     .ok_or_else(|| invalid("the masked jagged reduction"))?;
-    crate::jagged_eval_sumcheck::check_jagged_evaluation_claim(
+    let z_star_rev: Vec<InnerChallenge> = z_star.iter().rev().copied().collect();
+    crate::jagged_eval_sumcheck::verify_jagged_evaluation_full(
         &bundle.jagged_eval,
         &packing.offsets,
+        z_row,
+        &z_col,
+        &z_star_rev,
         w_at_z,
+        challenger,
     )
     .map_err(ZkJaggedRejection::Invalid)?;
-    crate::jagged_eval_sumcheck::replay_jagged_evaluation_transcript(&bundle.jagged_eval, challenger);
 
     let lsh = bundle.commit.log_stacking_height as usize;
     let total_stripes: usize = preceding_rounds.iter().map(|(_, a)| a >> lsh).sum::<usize>()

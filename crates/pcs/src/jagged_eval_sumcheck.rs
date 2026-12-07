@@ -868,6 +868,81 @@ pub fn replay_jagged_evaluation_transcript<C: p3_challenger::FieldChallenger<Inn
     }
 }
 
+/// The full host check of a jagged-eval proof, for a verifier that no
+/// recursion circuit follows (the zk compact shrink is terminal): the claimed
+/// sum is `weight`, every round polynomial is quadratic and sums to the
+/// running claim over `{0, 1}`, the point is the transcript's challenges (in
+/// [`prove_jagged_evaluation`]'s order) and the final value is both the last
+/// round's value at its challenge and the closing identity
+/// `BP(point) * sum_k eq(z_col, k) * eq(merged_prefix_sums[k], point)`.
+/// It consumes the challenger exactly as [`prove_jagged_evaluation`] does, so
+/// it replaces [`replay_jagged_evaluation_transcript`]; with it every field of
+/// the proof is determined by the transcript, so the proof has one encoding.
+pub fn verify_jagged_evaluation_full<C: p3_challenger::FieldChallenger<InnerVal>>(
+    proof: &JaggedSumcheckEvalProof<InnerChallenge>,
+    prefix_sums: &[usize],
+    z_row: &[InnerChallenge],
+    z_col: &[InnerChallenge],
+    z_trace: &[InnerChallenge],
+    weight: InnerChallenge,
+    challenger: &mut C,
+) -> Result<(), alloc::string::String> {
+    let psp = &proof.partial_sumcheck_proof;
+    if prefix_sums.len() < 2 {
+        challenger.observe_algebra_element(InnerChallenge::ZERO);
+        let empty = psp.univariate_polys.is_empty()
+            && psp.claimed_sum == InnerChallenge::ZERO
+            && psp.point_and_eval.0.is_empty()
+            && psp.point_and_eval.1 == InnerChallenge::ZERO;
+        return if empty { Ok(()) } else { Err("a jagged-eval proof over no columns is empty".into()) };
+    }
+    check_jagged_evaluation_claim(proof, prefix_sums, weight)?;
+    let n = psp.univariate_polys.len();
+    let half = n / 2;
+    challenger.observe_algebra_element(psp.claimed_sum);
+    let mut claim = psp.claimed_sum;
+    let mut point: Vec<InnerChallenge> = alloc::vec![InnerChallenge::ZERO; n];
+    for (round, poly) in psp.univariate_polys.iter().enumerate() {
+        let at_0 = poly.eval_at_point(InnerChallenge::ZERO);
+        let at_1 = poly.eval_at_point(InnerChallenge::ONE);
+        if at_0 + at_1 != claim {
+            return Err(alloc::format!("jagged-eval round {round} does not sum to the claim"));
+        }
+        for &c in &poly.coefficients {
+            challenger.observe_algebra_element(c);
+        }
+        let alpha: InnerChallenge = challenger.sample_algebra_element();
+        claim = poly.eval_at_point(alpha);
+        point[n - 1 - round] = alpha;
+    }
+    if psp.point_and_eval.0 != point {
+        return Err("jagged-eval point is not the transcript's challenges".into());
+    }
+    if psp.point_and_eval.1 != claim {
+        return Err("jagged-eval final value is not the last round's".into());
+    }
+    let num_chips = prefix_sums.len() - 1;
+    let z_col_eq = crate::jagged_branching_program::partial_lagrange(z_col);
+    if z_col_eq.len() < num_chips {
+        return Err("jagged-eval column point is too short".into());
+    }
+    let mut eq_sum = InnerChallenge::ZERO;
+    for k in 0..num_chips {
+        let lo = bits_big_endian::<InnerChallenge>(prefix_sums[k], half);
+        let hi = bits_big_endian::<InnerChallenge>(prefix_sums[k + 1], half);
+        let mut eq = z_col_eq[k];
+        for (bit, x) in lo.iter().chain(hi.iter()).zip(point.iter()) {
+            eq *= *x * *bit + (InnerChallenge::ONE - *x) * (InnerChallenge::ONE - *bit);
+        }
+        eq_sum += eq;
+    }
+    let bp = BranchingProgram::new(z_row.to_vec(), z_trace.to_vec());
+    if bp.eval(&point[..half], &point[half..]) * eq_sum != claim {
+        return Err("jagged-eval closing identity".into());
+    }
+    Ok(())
+}
+
 // Suppress unused-import warning for bits_big_endian (re-exported
 // for downstream use; not directly called here once naive prover
 // lands).
