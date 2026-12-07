@@ -201,11 +201,12 @@ fn run(gkr: &[u8], vec: &Vectors, check: bool) -> Result<Arc<zkm_recursion_core:
                         *acc.entry(o + l).or_insert(SymbolicExt::ZERO) += SymbolicExt::from(w) * basis(l);
                     }
                 }
-                if let Some((offset, rho, point)) = &c.mask {
+                if let Some((offset, degree, rho, point)) = &c.mask {
+                    assert_eq!(*degree, zkm_pcs::zk_mask::GKR_MASK_DEGREE);
                     let mut at = *offset;
                     for z in point {
                         let mut power: SymbolicExt<F, EF> = SymbolicExt::ONE;
-                        for _ in 0..zkm_pcs::zk_mask::GKR_MASK_DEGREE {
+                        for _ in 0..*degree {
                             power = power * SymbolicExt::from(*z);
                             let w = (power - SymbolicExt::from(EF::from(half))) * SymbolicExt::from(*rho);
                             for l in 0..5 {
