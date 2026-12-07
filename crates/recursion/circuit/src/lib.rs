@@ -32,6 +32,9 @@ pub mod jagged_eval;
 pub mod jagged_eval_primitives;
 pub mod jagged_witness;
 pub mod logup_gkr;
+pub mod logup_gkr_zk;
+#[cfg(test)]
+mod logup_gkr_zk_tests;
 pub mod logup_proof;
 pub mod machine;
 pub mod merkle_tree;
