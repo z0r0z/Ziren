@@ -54,6 +54,21 @@ pub mod zk_budget;
 pub mod zk_mask;
 #[cfg(feature = "zk")]
 pub mod zk_rng;
+#[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
+pub mod zk_test_hooks;
+
+// The `zk-test-hooks` feature exposes a fixed prover seed, a transcript with
+// fixed challenges and hooks that switch the zero-knowledge masks off or make
+// the prover dishonest: a build that enables it proves nothing and hides
+// nothing.  It refuses to compile unless the build opts in explicitly with
+// `ZKM_ZK_TEST_HOOKS=1` in the environment (the zk tests' command line), so
+// that no feature unification can switch it on unnoticed.
+#[cfg(feature = "zk-test-hooks")]
+const _: () = assert!(
+    option_env!("ZKM_ZK_TEST_HOOKS").is_some(),
+    "the `zk-test-hooks` feature breaks zero knowledge and soundness on purpose; it builds only \
+     with ZKM_ZK_TEST_HOOKS=1 set, for the zk tests"
+);
 
 pub use air::*;
 pub use chip::*;

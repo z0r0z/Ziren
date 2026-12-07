@@ -231,6 +231,25 @@ zk_compact_ring!(
     super::fixed::FixedChallenger::new()
 );
 
+#[cfg(any(test, feature = "zk-test-hooks"))]
+zk_compact_ring!(
+    /// The zk compact shrink ring under the suite's real transcript that also
+    /// records its draws ([`super::fixed::RecordingChallenger`]): its proofs
+    /// are the production ring's.  Test-only.
+    ZkCompactShrinkRecording,
+    super::fixed::RecordingChallenger<S>,
+    super::fixed::RecordingChallenger::<S>::new()
+);
+
+#[cfg(any(test, feature = "zk-test-hooks"))]
+zk_compact_ring!(
+    /// The zk compact shrink ring under a replayed transcript
+    /// ([`super::fixed::ReplayChallenger`]).  Test-only.
+    ZkCompactShrinkReplay,
+    super::fixed::ReplayChallenger,
+    super::fixed::ReplayChallenger::new()
+);
+
 /// Independently approved zk shrink verifying key; construct at trusted
 /// setup, never from a submitted proof.
 #[derive(Clone)]

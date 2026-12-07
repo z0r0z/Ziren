@@ -219,7 +219,14 @@ impl JaggedShardVerifier {
     {
         #[cfg(feature = "zk")]
         if crate::shard_level::zk::ring_has_random_rows::<SC>() {
-            let _ = pinned;
+            // The zk ring is terminal: no recursion circuit pins its
+            // geometry, and its opening checks none.  A verifier that asks
+            // for pins would otherwise accept an unpinned proof.
+            if pinned.is_some() {
+                return Err(JaggedShardVerifyError::JaggedPcs(
+                    "a zk shard admits no recursion pins".into(),
+                ));
+            }
             return super::zk_verifier::verify_shard_zk::<SC, A>(
                 self.max_log_row_count,
                 _vk,

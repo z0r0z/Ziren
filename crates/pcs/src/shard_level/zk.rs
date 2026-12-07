@@ -425,7 +425,22 @@ where
                 height + random_rows <= 1usize << pm.num_variables(),
                 "zk random rows: chip {name} has no room for its random rows"
             );
-            values.extend((0..random_rows * width).map(|_| random_element::<F>(rng)));
+            #[allow(unused_mut)]
+            let mut fresh: Vec<F> =
+                (0..random_rows * width).map(|_| random_element::<F>(rng)).collect();
+            // Test-only: the random rows off, or forced to given cells.
+            #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
+            match crate::zk_test_hooks::random_rows() {
+                crate::zk_test_hooks::RandomRows::Zero => fresh.iter_mut().for_each(|c| *c = F::ZERO),
+                crate::zk_test_hooks::RandomRows::Forced(_) => {
+                    if let Some(forced) = crate::zk_test_hooks::forced_random_rows::<F>(&name) {
+                        assert_eq!(forced.len(), fresh.len(), "zk test hooks: chip {name}'s forced rows");
+                        fresh = forced;
+                    }
+                }
+                crate::zk_test_hooks::RandomRows::Fresh => {}
+            }
+            values.extend(fresh);
             let padded = PaddedMle::padded_with_zeros(
                 alloc::sync::Arc::new(Mle::from_row_major(RowMajorMatrix::new(values, width))),
                 pm.num_variables(),
@@ -507,6 +522,48 @@ mod tests {
             let table = cut.post_skip_table::<F>(&eq_hi, eq_sharp_r0, r0, blocks);
             let direct: EF = (0..blocks).map(|x| table[x] * eq_be_at(&z_hi, x)).sum();
             assert_eq!(cut.eval_at::<F>(&zeta_hi_be, &z_hi, eq_sharp_r0, r0), direct, "h {h}");
+        }
+    }
+
+    /// A lookup whose multiplicity reads a main column (directly, in a sum
+    /// or beside a preprocessed column) is refused for a zk chip: uniform
+    /// random rows would make it live.  A preprocessed or constant
+    /// multiplicity, or a main column of weight zero, is admitted; a global
+    /// lookup is refused by [`check_zk_chip`]'s second rule.
+    #[test]
+    fn multiplicities_reading_main_columns_are_refused() {
+        use crate::air::LookupScope;
+        use crate::lookup::LookupKind;
+        use p3_air::{PairCol, VirtualPairCol};
+        let lookup = |multiplicity: VirtualPairCol<F>| {
+            crate::Lookup::new(
+                alloc::vec![VirtualPairCol::single_main(0)],
+                multiplicity,
+                LookupKind::Memory,
+                LookupScope::Local,
+            )
+        };
+        let refused = [
+            VirtualPairCol::single_main(1),
+            VirtualPairCol::new_main(alloc::vec![(2, F::NEG_ONE)], F::ONE),
+            VirtualPairCol::new(
+                alloc::vec![(PairCol::Preprocessed(0), F::ONE), (PairCol::Main(3), F::TWO)],
+                F::ZERO,
+            ),
+        ];
+        for m in refused {
+            assert!(!multiplicity_is_constant_on_main(&lookup(m)), "a main-dependent multiplicity");
+        }
+        let admitted = [
+            VirtualPairCol::single_preprocessed(0),
+            VirtualPairCol::constant(F::ONE),
+            VirtualPairCol::new(
+                alloc::vec![(PairCol::Preprocessed(1), F::ONE), (PairCol::Main(0), F::ZERO)],
+                F::ZERO,
+            ),
+        ];
+        for m in admitted {
+            assert!(multiplicity_is_constant_on_main(&lookup(m)), "a main-independent multiplicity");
         }
     }
 }

@@ -489,7 +489,12 @@ where
     );
     assert_eq!(output.numerator.len(), 2usize << i_vars, "the output's interaction axis");
     let output = LogUpGkrOutput { numerator: output.numerator, denominator: output.denominator };
-    let layers = output_layers(extended_output(&output, virtual_cells::<F, EF>(layout, region)));
+    #[allow(unused_mut)]
+    let mut extended = extended_output(&output, virtual_cells::<F, EF>(layout, region));
+    // Test-only: a dishonest prover's output.
+    #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
+    crate::zk_test_hooks::tamper_extended_output(&mut extended.0, &mut extended.1, alpha, &betas);
+    let layers = output_layers(extended);
     circuit.layers.reverse();
     let real_layers: Vec<&LayerState<F, EF>> =
         circuit.layers.iter().filter(|l| l.num_row_variables() >= 1).collect();

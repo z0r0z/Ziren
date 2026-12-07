@@ -328,7 +328,8 @@ where
             }
         });
 
-        let (numer_mat, denom_mat) = build_chip_interaction_tables_masked::<F, EF>(
+        #[allow(unused_mut)]
+        let (mut numer_mat, denom_mat) = build_chip_interaction_tables_masked::<F, EF>(
             &interactions,
             mt_values,
             mt_width,
@@ -338,6 +339,18 @@ where
             global,
             constrained,
         );
+        // Test-only: a dishonest prover's first layer.
+        #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
+        if constrained.is_some() {
+            crate::zk_test_hooks::tamper_first_layer(
+                &chip.name(),
+                &mut numer_mat.values,
+                &denom_mat.values,
+                num_interactions,
+                mt_values,
+                mt_width,
+            );
+        }
 
         let chip_height: usize = numer_mat.values.len().checked_div(num_interactions).unwrap_or(0);
         debug_assert!(chip_height <= 1usize << num_row_variables);
