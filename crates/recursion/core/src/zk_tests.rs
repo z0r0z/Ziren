@@ -30,6 +30,18 @@ type Bundle = zkm_pcs::jagged_pcs::jagged::JaggedPcsProofGeneric<CompactMmcs<Kec
 /// Fibonacci to `n`, then `a + b` of two hinted values checked against 12:
 /// every witness pair summing to 12 proves the same (empty) statement.
 pub(crate) fn hinted_program(n: u32) -> Arc<RecursionProgram<F>> {
+    let mut program = RecursionProgram::new(
+        crate::RawProgram::from_linear(hinted_instructions(n)),
+        0,
+        Vec::new(),
+        None,
+    );
+    program.total_memory = program.computed_total_memory();
+    Arc::new(program)
+}
+
+/// The instructions of [`hinted_program`].
+pub(crate) fn hinted_instructions(n: u32) -> Vec<crate::Instruction<F>> {
     use crate::runtime::instruction::HintInstr;
     use crate::{Address, Instruction};
     let base = n + 10;
@@ -59,10 +71,7 @@ pub(crate) fn hinted_program(n: u32) -> Arc<RecursionProgram<F>> {
             core::array::from_fn(|i| base + 10 + i as u32),
         )))
         .collect::<Vec<_>>();
-    let mut program =
-        RecursionProgram::new(crate::RawProgram::from_linear(instructions), 0, Vec::new(), None);
-    program.total_memory = program.computed_total_memory();
-    Arc::new(program)
+    instructions
 }
 
 pub(crate) fn record(program: &Arc<RecursionProgram<F>>, witness: [u32; 2]) -> ExecutionRecord<F> {
@@ -332,6 +341,10 @@ fn random_rows_violate_the_air() {
     );
     assert_ne!(value, EF::ZERO, "a uniform row violates the permutation's constraints");
 }
+
+#[cfg(feature = "zk-test-hooks")]
+#[path = "zk_tests_hooked.rs"]
+mod hooked;
 
 /// Solve `B·x = t` over `F`, or `None` when `t` is outside `B`'s column
 /// space (`rank(B) < rank([B | t])`).
