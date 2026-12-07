@@ -666,7 +666,7 @@ impl<HV> RecursiveZkWhirVerifier<HV> {
             merkle_bind::<C, HV>(builder, &felts, &leaf.path, &b, &proof.round_commitments[n - 2]);
             let mut mask = S::<C>::ZERO;
             for (u, &v) in leaf.values[0].iter().enumerate() {
-                mask += S::<C>::from(basis::<C>(u)) * v;
+                mask += S::<C>::from(v) * basis::<C>(u);
             }
             let mut fold = S::<C>::ZERO;
             for (&a, &e) in leaf.ef_values.iter().zip(&eqg_last) {
@@ -819,8 +819,8 @@ mod tests {
 
     struct Inst {
         cfg: WhirConfig,
-        prep: JaggedWhirProverDataGeneric<JaggedMmcs>,
-        main: JaggedWhirProverDataGeneric<JaggedMmcs>,
+        prep: Arc<JaggedWhirProverDataGeneric<JaggedMmcs>>,
+        main: Arc<JaggedWhirProverDataGeneric<JaggedMmcs>>,
         point: Vec<EF>,
         claims: Vec<HClaim>,
         jagged: ZkJaggedInput,
@@ -830,7 +830,7 @@ mod tests {
     fn instance(seed: u64, zero_bits: bool) -> Inst {
         let cfg = config(zero_bits);
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut commit = |rng: &mut StdRng, stripes: usize, main: bool| {
+        let commit = |rng: &mut StdRng, stripes: usize, main: bool| {
             let cells: Vec<Vec<F>> = (0..stripes)
                 .map(|_| (0..1usize << LSH).map(|_| F::from_u32(rng.gen::<u32>() >> 2)).collect())
                 .collect();
@@ -895,7 +895,7 @@ mod tests {
             Arc::new(Radix2DitParallel::<EF>::default()),
             cfg.clone(),
         );
-        Inst { cfg, prep, main, point, claims, jagged, proof }
+        Inst { cfg, prep: Arc::new(prep), main: Arc::new(main), point, claims, jagged, proof }
     }
 
     fn roots(inst: &Inst) -> Vec<[F; 8]> {
