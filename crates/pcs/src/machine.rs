@@ -1586,6 +1586,18 @@ impl<SC: StarkGenericConfig, A: MachineAir<Val<SC>> + Air<SymbolicAirBuilder<Val
             + p3_challenger::GrindingChallenger<Witness = crate::jagged_pcs::JaggedVal>
             + p3_challenger::CanObserve<crate::WhirRingCommitment<SC>>,
     {
+        // The zk ring proves one terminal shard and nothing else: no global
+        // proofs ride along (they would go unread), one encoding.
+        #[cfg(feature = "zk")]
+        if crate::shard_level::zk::ring_has_random_rows::<SC>()
+            && (!proof.global_proofs.is_empty() || proof.shard_proofs.len() != 1)
+        {
+            return Err(MachineVerificationError::InvalidShardProof(
+                VerificationError::JaggedShardVerifier(
+                    "zk shard: a zk proof is one shard proof and no global proof".to_string(),
+                ),
+            ));
+        }
         if self.defers_global_lookups() {
             return self.verify_deferred_global_lookups(vk, proof, challenger);
         }

@@ -67,6 +67,11 @@ pub(crate) fn accelerated_grind<C>(challenger: &mut C, bits: usize) -> C::Witnes
 where
     C: GrindingChallenger + Clone + Sync + 'static,
 {
+    if bits == 0 {
+        // No work, no witness: `check_witness(0, _)` observes nothing, and
+        // the zk verifier ([`check_witness_canonical`]) admits only zero.
+        return <C::Witness as p3_field::PrimeCharacteristicRing>::ZERO;
+    }
     if let Some(accelerated) = grind_accelerator_for::<C>() {
         return accelerated(challenger, bits);
     }
@@ -164,4 +169,20 @@ where
     let ok = challenger.check_witness(bits, witness);
     debug_assert!(ok);
     witness
+}
+
+/// `check_witness`, with one accepted witness when `bits` is zero: at zero
+/// bits `check_witness` accepts every witness without observing it, so the
+/// zk verifier asks for the zero the provers return
+/// ([`accelerated_grind`], [`deterministic_grind`]) and a zk proof keeps one
+/// encoding.
+pub(crate) fn check_witness_canonical<C: GrindingChallenger>(
+    challenger: &mut C,
+    bits: usize,
+    witness: C::Witness,
+) -> bool {
+    if bits == 0 {
+        return witness == <C::Witness as p3_field::PrimeCharacteristicRing>::ZERO;
+    }
+    challenger.check_witness(bits, witness)
 }

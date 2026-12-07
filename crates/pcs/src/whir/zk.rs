@@ -1177,7 +1177,7 @@ where
     let jagged_weights = jagged_claim_weights(&jagged, point, &eq_bp, total);
     let jagged_value = jagged.final_claim
         - jagged.w_at_z * eq_bp.iter().zip(sent.iter()).map(|(&e, &v)| e * v).sum::<EF>();
-    if !challenger.check_witness(config.batch_pow_bits, proof.batch_grinding_witness) {
+    if !crate::whir::grind::check_witness_canonical(challenger, config.batch_pow_bits, proof.batch_grinding_witness) {
         return Err(WhirVerifierError::BatchPowMismatch);
     }
     let lambda: EF = challenger.sample_algebra_element();
@@ -1333,7 +1333,7 @@ where
             challenger.observe_algebra_element(c2);
             let pow = whir.folding_pow.get(pow_flat).ok_or_else(|| shape("folding pow"))?;
             pow_flat += 1;
-            if !challenger.check_witness(round_cfg.pow_bits.get(var).copied().unwrap_or(0), pow.0) {
+            if !crate::whir::grind::check_witness_canonical(challenger, round_cfg.pow_bits.get(var).copied().unwrap_or(0), pow.0) {
                 return Err(WhirVerifierError::PowMismatch { round: s, var });
             }
             let r: EF = challenger.sample_algebra_element();
@@ -1367,7 +1367,7 @@ where
 
         let query_pow = whir.folding_pow.get(pow_flat).ok_or_else(|| shape("query pow"))?;
         pow_flat += 1;
-        if !challenger.check_witness(round_cfg.queries_pow_bits, query_pow.0) {
+        if !crate::whir::grind::check_witness_canonical(challenger, round_cfg.queries_pow_bits, query_pow.0) {
             return Err(WhirVerifierError::PowMismatch { round: s, var: usize::MAX });
         }
         let domain_mask = (1usize << stage.domain_log) - 1;
@@ -1447,7 +1447,7 @@ where
     for d in disclosed.iter() {
         challenger.observe_algebra_element(*d);
     }
-    if !challenger.check_witness(config.final_pow_bits, whir.final_pow.0) {
+    if !crate::whir::grind::check_witness_canonical(challenger, config.final_pow_bits, whir.final_pow.0) {
         return Err(WhirVerifierError::PowMismatch { round: n, var: usize::MAX });
     }
     let final_openings =

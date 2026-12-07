@@ -519,18 +519,38 @@ fn zk_rejects_other_prover_edits() {
     // An unknown chip name beside the real ones.
     let mut extra = proof.clone();
     extra.shard_proofs[0].jagged_shard_proof.chip_heights.insert("NoSuchChip".into(), 16);
-    match verify(&prover, &vk, &extra) {
-        Ok(()) => eprintln!("FINDING (malleability): an unknown chip name in chip_heights is accepted"),
-        Err(e) => eprintln!("REJECTED unknown chip name: {}", e.chars().take(200).collect::<String>()),
-    }
+    expect_rejected(
+        "an unknown chip name in chip_heights",
+        verify(&prover, &vk, &extra).map_or_else(Outcome::Rejected, |()| Outcome::Accepted),
+    );
     // Trailing bytes after the bundle.
     let mut trailing = proof.clone();
     if let EvaluationProof::Bytes(b) = &mut trailing.shard_proofs[0].jagged_shard_proof.evaluation_proof {
         b.extend_from_slice(&[0u8; 7]);
     }
-    match verify(&prover, &vk, &trailing) {
-        Ok(()) => eprintln!("FINDING (malleability): trailing bytes after the bundle are accepted"),
-        Err(e) => eprintln!("REJECTED trailing bytes: {}", e.chars().take(200).collect::<String>()),
+    expect_rejected(
+        "trailing bytes after the bundle",
+        verify(&prover, &vk, &trailing).map_or_else(Outcome::Rejected, |()| Outcome::Accepted),
+    );
+    // The bundle re-encoded with a wider integer form (rmp accepts a
+    // `uint 64` where the canonical encoding writes a fixint).
+    {
+        let b = bundle_of(&proof.shard_proofs[0].jagged_shard_proof);
+        let canonical_bytes = b.to_bytes();
+        let mut wide = proof.clone();
+        if let Some(at) = canonical_bytes.iter().position(|&x| x <= 0x7f) {
+            let mut w = canonical_bytes[..at].to_vec();
+            w.push(0xcf);
+            w.extend_from_slice(&u64::from(canonical_bytes[at]).to_be_bytes());
+            w.extend_from_slice(&canonical_bytes[at + 1..]);
+            if Bundle::from_bytes(&w).is_some() {
+                wide.shard_proofs[0].jagged_shard_proof.evaluation_proof = EvaluationProof::Bytes(w);
+                expect_rejected(
+                    "a bundle with a wider integer encoding",
+                    verify(&prover, &vk, &wide).map_or_else(Outcome::Rejected, |()| Outcome::Accepted),
+                );
+            }
+        }
     }
 
     // Single bit flips over the serialized proof.  An accepted flip is benign
@@ -539,7 +559,7 @@ fn zk_rejects_other_prover_edits() {
     let bytes = bincode::serialize(&proof).unwrap();
     let reference = canonical(&proof);
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xf11b);
-    let (mut unparsed, mut rejected, mut same, mut panicked) = (0usize, 0usize, 0usize, Vec::new());
+    let (mut unparsed, mut rejected, same, mut panicked) = (0usize, 0usize, 0usize, Vec::new());
     let flips = 160;
     for _ in 0..flips {
         let at = rng.gen_range(0..bytes.len());
@@ -554,20 +574,20 @@ fn zk_rejects_other_prover_edits() {
             Err(e) => panicked.push((at, bit, panic_text(e))),
             Ok(Err(_)) => rejected += 1,
             Ok(Ok(())) => {
-                // Accepted: benign only in a field no zk check reads.
+                // Every field is read or canonical: no flip is accepted.
                 assert!(
                     canonical(&p) == reference,
                     "FORGERY ACCEPTED: bit {bit} of byte {at} flipped to a different accepted proof \
                      (bundle parts that differ: {:?})",
                     bundle_parts_that_differ(&p, &proof, true)
                 );
-                same += 1;
+                panic!("SECOND ENCODING ACCEPTED: bit {bit} of byte {at}");
             }
         }
     }
     eprintln!(
         "{flips} bit flips over {} bytes: {unparsed} do not parse, {rejected} rejected, {same} \
-         accepted in unread fields, {} verifier panics {panicked:?}",
+         accepted, {} verifier panics {panicked:?}",
         bytes.len(),
         panicked.len()
     );
@@ -604,6 +624,7 @@ fn zk_rejects_other_prover_edits() {
                 );
                 let parts = format!("{:?}", bundle_parts_that_differ(&p, &proof, false));
                 *landed.entry(parts).or_default() += 1;
+                panic!("SECOND ENCODING ACCEPTED: bit {bit} of bundle byte {at} ({landed:?})");
             }
         }
     }
@@ -802,9 +823,9 @@ fn normal_form(p: &MachineProof<SC>) -> Vec<u8> {
 }
 
 /// Which fields of the proof the zk verifier reads: each mutation below
-/// leaves the statement alone; the accepted ones are fields no zk check
-/// reads (proof malleability, not a forgery), and the test fails if a
-/// mutation outside that list is accepted.  The proof-of-work witnesses are
+/// leaves the statement alone, and every one is now rejected (the fields no
+/// zk check reads must hold their one canonical value), so the test fails
+/// if any is accepted.  The proof-of-work witnesses are
 /// free here only because this harness grinds at zero bits;
 /// `zk_shard_rejects_every_mutation` checks them at the production bits.
 #[test]
@@ -827,23 +848,10 @@ fn zk_fields_the_verifier_reads() {
         f(&mut p.shard_proofs[0].jagged_shard_proof);
         p
     };
-    let unread = [
-        "opening preprocessed.next",
-        "opening main.next",
-        "opening permutation.local",
-        "opening permutation.next",
-        "opening quotient",
-        "opening local_cumulative_sum",
-        "opening log_degree",
-        "main_original_commitment",
-        "preprocessed_original_commitment",
-        "row_counts",
-        "padding_column_counts",
-        "preprocessed_row_counts",
-        "padding_row_heights",
-        "global_chain_lane",
-        "GKR witness (zero-bit grinding)",
-    ];
+    // Every field is read or required canonical (the zk shard verifier's
+    // `check_canonical_shard`, the zero witness at zero grinding bits, the
+    // zero lane): no edit is accepted.
+    let unread: [&str; 0] = [];
     let mut lane = proof.clone();
     lane.shard_proofs[0].global_chain_lane = 1;
     let cases: Vec<(&str, MachineProof<SC>)> = vec![
@@ -864,6 +872,14 @@ fn zk_fields_the_verifier_reads() {
         ("jagged public values", edit(&|p| p.public_values[0] += F::ONE)),
         ("global_chain_lane", lane),
         ("GKR witness (zero-bit grinding)", edit(&|p| p.logup_gkr_proof.witness += F::ONE)),
+        ("chip_heights unknown name", edit(&|p| {
+            p.chip_heights.insert("NoSuchChip".into(), 16);
+        })),
+        ("global proof appended", {
+            let mut p = proof.clone();
+            p.global_proofs.push(p.shard_proofs[0].clone());
+            p
+        }),
     ];
     let mut accepted = Vec::new();
     for (what, bad) in &cases {
@@ -931,13 +947,10 @@ fn zk_bundle_fields_the_verifier_reads() {
         ("y_per_chip last", Box::new(move |b| *b.y_per_chip.last_mut().unwrap().last_mut().unwrap() += one)),
         ("reduction last eval point", Box::new(move |b| *b.reduction.eval_point.last_mut().unwrap() += one)),
     ];
-    let unread = [
-        "packing.log_dense_size",
-        "commit.chip_dims[0]",
-        "commit.chip_dims pushed",
-        "jagged_eval final eval",
-        "jagged_eval point",
-    ];
+    // The dense size is checked against the total, the commit's shape
+    // against its area and the jagged-eval sumcheck in full (point, final
+    // value, closing identity): no bundle edit is accepted.
+    let unread: [&str; 0] = [];
     let mut accepted = Vec::new();
     for (what, f) in &cases {
         let bad = with_bundle(&proof, |b| f(b));

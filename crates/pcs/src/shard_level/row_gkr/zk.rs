@@ -652,7 +652,11 @@ where
         )));
     }
 
-    if !crate::logup_gkr::gkr_check_witness(challenger, gkr_grinding_bits(), proof.witness) {
+    if !crate::whir::grind::check_witness_canonical(
+        challenger,
+        gkr_grinding_bits(),
+        crate::logup_gkr::from_f(proof.witness),
+    ) {
         return Err(fail("GKR grinding witness check failed".into()));
     }
     let alpha: EF<SC> = challenger.sample_algebra_element::<EF<SC>>();

@@ -128,6 +128,29 @@ impl<S: HashSuite> ShrinkStrategy for ZkCompactShrink<S> {
     }
 }
 
+/// Decode a zk compact shrink proof (`bincode` of [`ZKMReduceProof`]) from
+/// untrusted bytes, strictly: the shard proof's bytes must be its own
+/// encoding, so trailing bytes and any second encoding of one proof are
+/// refused.  The key part is decoded as is: its chip-ordering map is written
+/// in a process's hash order, and [`ZKMProver::verify_zk_shrink_for_digest`]
+/// admits it only by its digest against the trusted key.  Together with the
+/// zk shard verifier's canonical-field checks (`zkm_pcs::shard_level::
+/// zk_verifier`) a statement has one accepted proof encoding up to the
+/// prover's randomness in the fields the verifier reads.
+pub fn decode_zk_shrink_strict<S: HashSuite>(
+    bytes: &[u8],
+) -> Result<ZKMReduceProof<ZkCompactShrink<S>>, &'static str> {
+    let mut rest = bytes;
+    let vk: zkm_pcs::StarkVerifyingKey<ZkCompactShrink<S>> =
+        bincode::deserialize_from(&mut rest).map_err(|_| "zk shrink key encoding")?;
+    let proof: zkm_pcs::ShardProof<ZkCompactShrink<S>> =
+        bincode::deserialize(rest).map_err(|_| "zk shrink proof encoding")?;
+    if bincode::serialize(&proof).map_err(|_| "zk shrink proof encoding")? != rest {
+        return Err("zk shrink proof bytes are not its canonical encoding");
+    }
+    Ok(ZKMReduceProof { vk, proof })
+}
+
 impl<C: ZKMProverComponents> ZKMProver<C> {
     /// The public values a zk compact shrink of `application_vk` with
     /// `public_values` must carry: the statement, with the root digest over
@@ -216,6 +239,14 @@ impl<C: ZKMProverComponents> ZKMProver<C> {
                 "zk shrink requires a single-root cap",
             ));
         }
+        // The bare machine verify below binds the public values through the
+        // transcript, but the recursion machine constrains only the digest
+        // slots (no public-value buses on any recursion ring): a generic
+        // machine cannot know which vector is the statement.  It is
+        // therefore never a verifier on its own; the statement equality
+        // above and the root-digest check below make this function the only
+        // zk shrink verifier.  (The Ethereum path exports main's plain
+        // compact shrink, not this proof.)
         let zk_prover = zk_compact_shrink_prover::<S>();
         let mut challenger = zk_prover.machine().config().challenger();
         zk_prover.machine().verify(
