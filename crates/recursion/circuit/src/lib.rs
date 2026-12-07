@@ -54,6 +54,10 @@ pub(crate) mod utils;
 pub mod whir_circuit;
 pub mod witness;
 pub mod zerocheck;
+pub mod zerocheck_zk;
+pub mod jagged_zk;
+#[cfg(test)]
+mod zc_zk_tests;
 
 pub use types::*;
 use zkm_pcs::{
