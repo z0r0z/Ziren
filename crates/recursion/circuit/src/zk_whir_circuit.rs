@@ -46,12 +46,7 @@ type S<C> = SymbolicExt<<C as zkm_recursion_compiler::ir::Config>::F, <C as zkm_
 /// A cell claim on the mask region, the shared shape of `logup_gkr_zk::ZkCellClaimVariable` (zk-rec-gkr 9014abb):
 /// `value = Σ_cells ef_cell_weights(o, w) + mask_claim_weights(offset, degree, point, ρ)` over the region's cells.
 /// The mask degree is explicit (GKR 5, zerocheck 4), never inferred from the offset.
-#[derive(Clone)]
-pub struct ZkCellClaimVariable<C: zkm_recursion_compiler::ir::Config> {
-    pub value: Ext<C::F, C::EF>,
-    pub cells: Vec<(usize, Ext<C::F, C::EF>)>,
-    pub mask: Option<(usize, usize, Ext<C::F, C::EF>, Vec<Ext<C::F, C::EF>>)>,
-}
+pub use crate::logup_gkr_zk::ZkCellClaimVariable;
 
 /// The base-cell weights of a claim (host `expand_claim_host`), in the host's order. Native drops zero mask weights
 /// before its region bound; a circuit cannot branch on a value, so every mask cell is bound to the region: stricter
