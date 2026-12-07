@@ -342,7 +342,7 @@ pub fn verify_jagged_inner_zk<Challenger, MT>(
     layout: &ZkCellLayout,
 ) -> Result<(), ZkJaggedRejection>
 where
-    MT: p3_commit::Mmcs<JaggedVal, Commitment: Clone> + Clone,
+    MT: p3_commit::Mmcs<JaggedVal, Commitment: Clone> + Clone + 'static,
     Challenger: p3_challenger::FieldChallenger<JaggedVal>
         + p3_challenger::GrindingChallenger<Witness = JaggedVal>
         + Clone

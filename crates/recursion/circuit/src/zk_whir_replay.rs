@@ -1,7 +1,7 @@
 //! Replay of a real proof's hiding WHIR opening in the circuit: the opening's inputs and transcript come from
 //! [`zkm_pcs::jagged_zk::ZkWhirCapture`] (armed around a native verification of the whole proof), the circuit's
 //! challenger starts from the captured sponge, and [`mutants`] are the opening's tampered twins.
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use std::{format, string::String, sync::Arc, vec::Vec};
 
 use p3_field::{BasedVectorSpace, PrimeCharacteristicRing};
 use zkm_pcs::jagged_pcs::JaggedMmcs;
