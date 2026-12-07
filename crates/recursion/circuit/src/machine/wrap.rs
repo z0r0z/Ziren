@@ -420,6 +420,27 @@ pub fn verify_wrap_jagged_core<C, SC, A>(
             }
             inner.digest = expected;
         }
+        PublicValuesOutputDigest::ReduceToStatement => {
+            let expected = recursion_public_values_digest::<C, SC>(builder, &inner);
+            for (value, recomputed) in inner.digest.iter().copied().zip(expected) {
+                builder.assert_felt_eq(value, recomputed);
+            }
+            builder.assert_felt_eq(inner.contains_execution_shard, C::F::ONE);
+            let zero: Felt<C::F> = builder.eval(C::F::ZERO);
+            let one: Felt<C::F> = builder.eval(C::F::ONE);
+            let zeros = [zero; zkm_recursion_core::air::RECURSIVE_PROOF_NUM_PV_ELTS];
+            let blank: &zkm_recursion_core::air::RecursionPublicValues<Felt<C::F>> =
+                zeros.as_slice().borrow();
+            let mut statement = *blank;
+            statement.committed_value_digest = inner.committed_value_digest;
+            statement.zkm_vk_digest = inner.zkm_vk_digest;
+            statement.vk_root = inner.vk_root;
+            statement.exit_code = inner.exit_code;
+            statement.is_complete = one;
+            statement.contains_execution_shard = one;
+            statement.digest = root_public_values_digest::<C, SC>(builder, &inner);
+            inner = statement;
+        }
     }
 
     if zkm_imm_wrap_vk_mode() {

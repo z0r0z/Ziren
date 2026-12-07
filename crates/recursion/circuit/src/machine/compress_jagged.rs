@@ -679,7 +679,8 @@ pub fn verify_compress_jagged<C, SC, A>(
             )
         }
         super::compress::PublicValuesOutputDigest::Root
-        | super::compress::PublicValuesOutputDigest::ReduceToRoot => {
+        | super::compress::PublicValuesOutputDigest::ReduceToRoot
+        | super::compress::PublicValuesOutputDigest::ReduceToStatement => {
             crate::machine::root_public_values_digest::<C, SC>(builder, _compress_public_values)
         }
     };

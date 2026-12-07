@@ -140,7 +140,58 @@ where
     P::NextRoundPoly: Send + Sync,
     Challenger: FieldChallenger<F>,
 {
+    reduce_sumcheck_to_evaluation_masked(polys, challenger, claims, t, lambda, None)
+}
+
+/// A sumcheck mask for [`reduce_sumcheck_to_evaluation_masked`]: the
+/// [`crate::zk_mask::LibraMask`] `g` over the sumcheck's variables, its
+/// challenge `ρ`, and the value the mask carries in from rounds proved before
+/// this driver (the univariate-skip round's `g_0(r0)`, zero otherwise).
+pub type SumcheckMask<'a, EF> = (&'a crate::zk_mask::LibraMask<EF>, EF, EF);
+
+/// [`reduce_sumcheck_to_evaluation`] with an optional sumcheck mask `(g, ρ,
+/// c)`: the wire message of the round that binds variable `v` is the RLC
+/// message plus `ρ` times the mask's message for `g_v` (whose bound sum
+/// starts at `c`), the claimed sum is the unmasked one and the final
+/// evaluation is the RLC of the component evaluations plus `ρ·(c +
+/// g(point))`.  The per-poly claim chain stays unmasked.
+pub fn reduce_sumcheck_to_evaluation_masked<F, EF, P, Challenger>(
+    polys: Vec<P>,
+    challenger: &mut Challenger,
+    claims: Vec<EF>,
+    t: usize,
+    lambda: EF,
+    mask: Option<SumcheckMask<'_, EF>>,
+) -> (PartialSumcheckProof<EF>, Vec<Vec<EF>>)
+where
+    F: Field,
+    EF: ExtensionField<F> + BasedVectorSpace<F>,
+    P: SumcheckPolyFirstRound<EF> + Send + Sync,
+    P::NextRoundPoly: Send + Sync,
+    Challenger: FieldChallenger<F>,
+{
     assert!(!polys.is_empty(), "reduce_sumcheck_to_evaluation: empty input");
+    assert!(t == 1 || mask.is_none(), "a masked sumcheck binds one variable per round");
+    let m = polys[0].num_variables() as usize;
+    if let Some((g, _, _)) = mask {
+        assert!(
+            g.num_variables() >= m,
+            "mask over {} variables for a {m}-variable sumcheck",
+            g.num_variables()
+        );
+    }
+    let mut bound_sum = mask.map_or(EF::ZERO, |(_, _, carried)| carried);
+    let add_mask = |poly: &mut UnivariatePolynomial<EF>, round: usize, bound_sum: EF| {
+        if let Some((g, rho, _)) = mask {
+            let message = g.round_message(m - 1 - round, m - 1 - round, bound_sum);
+            if poly.coefficients.len() < message.coefficients.len() {
+                poly.coefficients.resize(message.coefficients.len(), EF::ZERO);
+            }
+            for (c, mc) in poly.coefficients.iter_mut().zip(&message.coefficients) {
+                *c += rho * *mc;
+            }
+        }
+    };
 
     let num_variables = polys[0].num_variables();
     assert!(
@@ -165,6 +216,7 @@ where
         .collect();
 
     let mut rlc_uni_poly = rlc_univariate_polynomials(&uni_polys, lambda);
+    add_mask(&mut rlc_uni_poly, 0, bound_sum);
     for c in &rlc_uni_poly.coefficients {
         observe_ext::<F, EF, _>(challenger, *c);
     }
@@ -172,11 +224,14 @@ where
 
     let mut alpha: EF = challenger.sample_algebra_element::<EF>();
     point.insert(0, alpha);
+    if let Some((g, _, _)) = mask {
+        bound_sum += g.univariate_at(m - 1, alpha);
+    }
 
     let mut polys_cursor: Vec<P::NextRoundPoly> =
         polys.into_par_iter().map(|poly| poly.fix_t_variables(alpha, t)).collect();
 
-    for _ in t..num_variables as usize {
+    for round in t..num_variables as usize {
         let alpha_prev = *point.first().unwrap();
         let round_claims: Vec<EF> =
             uni_polys.iter().map(|poly| poly_eval(&poly.coefficients, alpha_prev)).collect();
@@ -187,6 +242,7 @@ where
             .map(|(poly, &round_claim)| poly.sum_as_poly_in_last_variable(Some(round_claim)))
             .collect();
         rlc_uni_poly = rlc_univariate_polynomials(&uni_polys, lambda);
+        add_mask(&mut rlc_uni_poly, round, bound_sum);
         for c in &rlc_uni_poly.coefficients {
             observe_ext::<F, EF, _>(challenger, *c);
         }
@@ -194,6 +250,9 @@ where
 
         alpha = challenger.sample_algebra_element::<EF>();
         point.insert(0, alpha);
+        if let Some((g, _, _)) = mask {
+            bound_sum += g.univariate_at(m - 1 - round, alpha);
+        }
 
         polys_cursor =
             polys_cursor.into_par_iter().map(|poly| poly.fix_last_variable(alpha)).collect();
@@ -207,7 +266,7 @@ where
         polys_cursor.iter().map(|poly| poly.get_component_poly_evals()).collect();
 
     let claimed_sum = rlc_eval(&claims, lambda);
-    let final_eval = rlc_eval(&evals, lambda);
+    let final_eval = rlc_eval(&evals, lambda) + mask.map_or(EF::ZERO, |(_, rho, _)| rho * bound_sum);
 
     (
         PartialSumcheckProof {

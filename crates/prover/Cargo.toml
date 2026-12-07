@@ -101,6 +101,9 @@ path = "scripts/prove_dump.rs"
 
 [features]
 compact-shrink = ["zkm-pcs/compact-shrink"]
+# The zero-knowledge compact shrink (`shrink::zk`); off by default.
+zk = ["compact-shrink", "zkm-pcs/zk"]
+zk-test-hooks = ["zk", "zkm-pcs/zk-test-hooks"]
 default = ["native-gnark"]
 native-gnark = ["zkm-recursion-gnark-ffi/native"]
 debug = ["zkm-core-machine/debug"]

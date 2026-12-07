@@ -47,6 +47,13 @@ mod verifier;
 pub mod whir;
 mod word;
 pub mod zerocheck_prover;
+#[cfg(feature = "zk")]
+pub mod jagged_zk;
+#[cfg(feature = "zk")]
+pub mod zk_budget;
+pub mod zk_mask;
+#[cfg(feature = "zk")]
+pub mod zk_rng;
 
 pub use air::*;
 pub use chip::*;
@@ -63,6 +70,8 @@ pub use prover::*;
 pub use record::*;
 #[cfg(feature = "compact-shrink")]
 pub use shrink::{Blake3Suite, CompactShrink, HashSuite, Keccak256Suite, Sha256Suite};
+#[cfg(feature = "zk")]
+pub use shrink::ZkCompactShrink;
 pub use traces::Traces;
 pub use types::*;
 pub use verifier::*;

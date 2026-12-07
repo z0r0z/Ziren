@@ -20,6 +20,12 @@ pub mod univariate_skip;
 pub mod verifier;
 pub mod zerocheck_poly;
 pub mod zerocheck_prover;
+pub mod zk;
+#[cfg(feature = "zk")]
+pub mod zk_prover;
+#[cfg(feature = "zk")]
+pub mod zk_verifier;
+pub mod zk_zerocheck;
 
 pub use logup_gkr_prover::*;
 pub use prover::*;

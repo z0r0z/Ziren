@@ -1247,7 +1247,7 @@ pub mod jagged {
     /// Without it the two halves of the proof are independent: the zerocheck
     /// consumes `opened_values`, the jagged phase consumes `y_per_chip`, and
     /// nothing requires them to describe one trace.
-    fn cross_bind_openings(
+    pub(crate) fn cross_bind_openings(
         y_per_chip: &[Vec<InnerChallenge>],
         opened_main: &[Vec<InnerChallenge>],
         z_col: &[InnerChallenge],

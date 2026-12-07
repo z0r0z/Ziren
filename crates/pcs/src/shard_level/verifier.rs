@@ -26,7 +26,7 @@ use crate::{Challenge, Chip, StarkGenericConfig, StarkVerifyingKey, Val};
 /// transcript observes, so the verifier requires exactly these: bits it did
 /// not derive from an observed height would let a prover move the masks after
 /// the challenges are fixed.
-fn height_bits<EF: Field>(height: usize, bit_len: usize) -> Vec<EF> {
+pub(crate) fn height_bits<EF: Field>(height: usize, bit_len: usize) -> Vec<EF> {
     (0..bit_len)
         .map(|i| {
             let shift = bit_len - 1 - i;
@@ -85,6 +85,14 @@ pub enum JaggedShardVerifyError {
     Zerocheck(String),
     /// Jagged-PCS opening verification failed.
     JaggedPcs(String),
+    /// A challenge of a zk shard under which a mask degenerates: a zero mask
+    /// or batching challenge, a LogUp-GKR layer challenge at which `Z(X) =
+    /// X(1 − X)` vanishes, or two opening points whose random-row weight
+    /// matrix is singular ([`crate::shard_level::zk::random_rows_hide`]).  The
+    /// proof reveals nothing wrong, but such a transcript could leave a
+    /// function of the witness in the clear, so the verifier rejects it and
+    /// an honest prover proves again with fresh randomness.
+    DegenerateChallenge(String),
     /// An unsupported proof sub-flow, named by the payload.  No verifier
     /// path constructs it.
     Unimplemented(&'static str),
@@ -108,6 +116,7 @@ impl core::fmt::Display for JaggedShardVerifyError {
             Self::LogupGkr(msg) => write!(f, "LogUp-GKR: {msg}"),
             Self::Zerocheck(msg) => write!(f, "zerocheck: {msg}"),
             Self::JaggedPcs(msg) => write!(f, "jagged-PCS: {msg}"),
+            Self::DegenerateChallenge(msg) => write!(f, "degenerate challenge: {msg}"),
             Self::Unimplemented(phase) => {
                 write!(f, "host-side JaggedShardVerifier: {phase} not yet implemented")
             }
@@ -208,6 +217,22 @@ impl JaggedShardVerifier {
             + p3_challenger::GrindingChallenger<Witness = crate::jagged_pcs::JaggedVal>
             + p3_challenger::CanObserve<crate::WhirRingCommitment<SC>>,
     {
+        #[cfg(feature = "zk")]
+        if crate::shard_level::zk::ring_has_random_rows::<SC>() {
+            let _ = pinned;
+            return super::zk_verifier::verify_shard_zk::<SC, A>(
+                self.max_log_row_count,
+                _vk,
+                chips,
+                prep_chip_dims,
+                proof,
+                challenger,
+                num_pv_elts,
+                machine_has_pv_buses,
+                preceding_rounds,
+                global_challenge,
+            );
+        }
         if proof.public_values.len() != num_pv_elts {
             return Err(JaggedShardVerifyError::PublicValuesLengthMismatch {
                 expected: num_pv_elts,
@@ -1354,7 +1379,7 @@ fn expected_round_padding(
 /// `zkm_recursion_circuit::zerocheck::full_geq` but on concrete
 /// extension-field values.
 #[allow(dead_code)] // kept for unit tests
-fn full_geq_host<EF: Field + Copy>(threshold: &[EF], eval_point: &[EF]) -> EF {
+pub(crate) fn full_geq_host<EF: Field + Copy>(threshold: &[EF], eval_point: &[EF]) -> EF {
     debug_assert_eq!(
         threshold.len(),
         eval_point.len(),
@@ -1677,7 +1702,7 @@ fn skip_geq_host<EF: Field + Copy>(
 /// reduced point must be `(challenges of rounds N−1 … 4, r0, r0, r0, r0)`.
 ///
 /// [`SKIP_POLY_LEN`]: crate::shard_level::univariate_skip::SKIP_POLY_LEN
-fn verify_zerocheck_skip_sumcheck_host<F, EF, Challenger>(
+pub(crate) fn verify_zerocheck_skip_sumcheck_host<F, EF, Challenger>(
     proof: &PartialSumcheckProof<EF>,
     challenger: &mut Challenger,
     num_variables: usize,
@@ -1758,7 +1783,7 @@ where
 ///
 /// Mirrors `zkm_recursion_circuit::zerocheck::eq_eval` but for concrete
 /// `Challenge<SC>` values instead of symbolic circuit exprs.
-fn eq_eval_host<EF: Field + Copy>(a: &[EF], b: &[EF]) -> EF {
+pub(crate) fn eq_eval_host<EF: Field + Copy>(a: &[EF], b: &[EF]) -> EF {
     debug_assert_eq!(a.len(), b.len(), "eq_eval_host: dimension mismatch");
     let one = EF::ONE;
     a.iter().zip(b.iter()).fold(one, |acc, (ai, bi)| acc * ((one - *ai) * (one - *bi) + *ai * *bi))
@@ -1768,7 +1793,7 @@ fn eq_eval_host<EF: Field + Copy>(a: &[EF], b: &[EF]) -> EF {
 ///
 /// Computes `Σ_i f[i] · eq(i, point)` via the standard partial-lagrange
 /// table expansion.  Length of `mle_evals` must equal `1 << point.len()`.
-fn evaluate_mle_host<EF: Field + Copy>(mle_evals: &[EF], point: &[EF]) -> EF {
+pub(crate) fn evaluate_mle_host<EF: Field + Copy>(mle_evals: &[EF], point: &[EF]) -> EF {
     let dim = point.len();
     assert_eq!(
         mle_evals.len(),
@@ -1814,7 +1839,7 @@ fn eval_coeffs_host<EF: Field + Copy>(coeffs: &[EF], x: EF) -> EF {
 ///   6. `p_{last}(α_last) == point_and_eval.1`
 ///
 /// Mirrors [`crate::recursion_circuit::sumcheck::verify_sumcheck`].
-fn verify_sumcheck_host<F, EF, Challenger>(
+pub(crate) fn verify_sumcheck_host<F, EF, Challenger>(
     proof: &PartialSumcheckProof<EF>,
     challenger: &mut Challenger,
     expected_num_variables: usize,

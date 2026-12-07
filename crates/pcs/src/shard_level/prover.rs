@@ -98,7 +98,7 @@ where
         };
         (main_commitment, precomputed_generic)
     } else {
-        let precomputed_generic = <SC as WhirRing>::commit_multilinears(&named_inner, pin);
+        let precomputed_generic = <SC as WhirRing>::commit_main_multilinears(&named_inner, pin);
         let digest_jv: [crate::jagged_pcs::JaggedVal; 8] =
             <SC as WhirRing>::digest_felts(&precomputed_generic.commit.original_commitment);
         let main_commitment: [Val<SC>; 8] = unsafe {
@@ -249,6 +249,10 @@ where
         + p3_challenger::GrindingChallenger<Witness = crate::jagged_pcs::JaggedVal>
         + CanObserve<crate::WhirRingCommitment<SC>>,
 {
+    #[cfg(feature = "zk")]
+    if crate::shard_level::zk::ring_has_random_rows::<SC>() {
+        return super::zk_prover::prove_shard_with_data_zk::<SC, A>(data, challenger);
+    }
     let ShardData {
         chips,
         main_pin,
@@ -1181,6 +1185,107 @@ where
         + p3_challenger::GrindingChallenger<Witness = crate::jagged_pcs::JaggedVal>
         + p3_challenger::CanObserve<crate::WhirRingCommitment<SC>>,
 {
+    prove_trusted_evaluations_inner::<SC, A>(
+        chips,
+        preprocessed_named,
+        preprocessed_claims,
+        preprocessed_commit,
+        main_traces,
+        shared_eval_point,
+        challenger,
+        preceding,
+        precomputed_commit,
+        pre_y_per_chip,
+        heights,
+        None,
+    )
+}
+
+/// [`prove_trusted_evaluations`] on the zk ring: the same rounds, opened by
+/// [`crate::WhirRing::prove_jagged_open_zk`] with the shard's claims on the
+/// mask region laid out by `layout`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn prove_trusted_evaluations_zk<SC, A>(
+    chips: &[&Chip<Val<SC>, A>],
+    preprocessed_named: &[(String, crate::multilinear::PaddedMle<Val<SC>>)],
+    preprocessed_claims: Vec<Vec<Challenge<SC>>>,
+    preprocessed_commit: &crate::jagged_pcs::jagged::PrecomputedJaggedCommitGeneric<
+        <SC as crate::WhirRing>::WhirMmcs,
+    >,
+    main_traces: &[crate::multilinear::PaddedMle<Val<SC>>],
+    shared_eval_point: &[Challenge<SC>],
+    challenger: &mut SC::Challenger,
+    precomputed_commit: crate::jagged_pcs::jagged::PrecomputedJaggedCommitGeneric<
+        <SC as crate::WhirRing>::WhirMmcs,
+    >,
+    pre_y_per_chip: Vec<Vec<Challenge<SC>>>,
+    heights: &[Option<usize>],
+    zk_claims: &[crate::zk_mask::ZkCellClaim<crate::InnerChallenge>],
+    layout: &crate::zk_mask::ZkCellLayout,
+) -> crate::shard_level::shard_proof::EvaluationProof
+where
+    SC: StarkGenericConfig + crate::WhirRing,
+    A: MachineAir<Val<SC>>,
+    Val<SC>: PrimeField + 'static,
+    Challenge<SC>: ExtensionField<Val<SC>> + 'static,
+    SC::Challenger: 'static
+        + p3_challenger::FieldChallenger<crate::jagged_pcs::JaggedVal>
+        + p3_challenger::GrindingChallenger<Witness = crate::jagged_pcs::JaggedVal>
+        + p3_challenger::CanObserve<crate::WhirRingCommitment<SC>>,
+{
+    prove_trusted_evaluations_inner::<SC, A>(
+        chips,
+        preprocessed_named,
+        preprocessed_claims,
+        preprocessed_commit,
+        main_traces,
+        shared_eval_point,
+        challenger,
+        Vec::new(),
+        precomputed_commit,
+        pre_y_per_chip,
+        heights,
+        Some((zk_claims, layout)),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prove_trusted_evaluations_inner<SC, A>(
+    chips: &[&Chip<Val<SC>, A>],
+    preprocessed_named: &[(String, crate::multilinear::PaddedMle<Val<SC>>)],
+    preprocessed_claims: Vec<Vec<Challenge<SC>>>,
+    preprocessed_commit: &crate::jagged_pcs::jagged::PrecomputedJaggedCommitGeneric<
+        <SC as crate::WhirRing>::WhirMmcs,
+    >,
+    main_traces: &[crate::multilinear::PaddedMle<Val<SC>>],
+    shared_eval_point: &[Challenge<SC>],
+    challenger: &mut SC::Challenger,
+    preceding: Vec<(
+        Vec<usize>,
+        crate::jagged_pcs::jagged::PrecomputedJaggedCommitGeneric<
+            <SC as crate::WhirRing>::WhirMmcs,
+        >,
+    )>,
+    precomputed_commit: crate::jagged_pcs::jagged::PrecomputedJaggedCommitGeneric<
+        <SC as crate::WhirRing>::WhirMmcs,
+    >,
+    pre_y_per_chip: Vec<Vec<Challenge<SC>>>,
+    heights: &[Option<usize>],
+    zk: Option<(
+        &[crate::zk_mask::ZkCellClaim<crate::InnerChallenge>],
+        &crate::zk_mask::ZkCellLayout,
+    )>,
+) -> crate::shard_level::shard_proof::EvaluationProof
+where
+    SC: StarkGenericConfig + crate::WhirRing,
+    A: MachineAir<Val<SC>>,
+    Val<SC>: PrimeField + 'static,
+    Challenge<SC>: ExtensionField<Val<SC>> + 'static,
+    SC::Challenger: 'static
+        + p3_challenger::FieldChallenger<crate::jagged_pcs::JaggedVal>
+        + p3_challenger::GrindingChallenger<Witness = crate::jagged_pcs::JaggedVal>
+        + p3_challenger::CanObserve<crate::WhirRingCommitment<SC>>,
+{
     use crate::{InnerChallenge, InnerVal, WhirRing};
     use core::any::TypeId;
 
@@ -1351,5 +1456,10 @@ where
             precomputed: &round.precomputed,
         });
     }
-    <SC as WhirRing>::prove_jagged_open(z_row, rounds, challenger)
+    match zk {
+        Some((zk_claims, layout)) => {
+            <SC as WhirRing>::prove_jagged_open_zk(z_row, rounds, zk_claims, layout, challenger)
+        }
+        None => <SC as WhirRing>::prove_jagged_open(z_row, rounds, challenger),
+    }
 }

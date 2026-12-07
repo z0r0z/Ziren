@@ -562,6 +562,15 @@ where
             pad_to_cluster(&mut named_traces, &cluster_widths, self.machine().max_log_row_count());
         }
         pad_to_global_family(self.machine(), &mut named_traces);
+        #[cfg(feature = "zk")]
+        if crate::shard_level::zk::ring_has_random_rows::<SC>() {
+            named_traces = crate::shard_level::zk::append_random_rows(
+                self.machine().chips(),
+                named_traces,
+                crate::shard_level::zk::zk_random_rows::<Val<SC>, SC::Challenge>(),
+                &mut crate::zk_rng::rng(),
+            );
+        }
 
         let chip_ordering: hashbrown::HashMap<String, usize> =
             named_traces.keys().enumerate().map(|(i, name)| (name.to_owned(), i)).collect();
