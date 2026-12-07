@@ -20,6 +20,8 @@ pub use compact::compact_shrink_prover;
 pub mod zk;
 #[cfg(feature = "zk")]
 pub mod zk_p2;
+#[cfg(all(feature = "zk", feature = "compact-shrink"))]
+pub mod zk_rec;
 
 /// Selects an output proof configuration and its proving implementation.
 ///
