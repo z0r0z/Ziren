@@ -125,6 +125,10 @@ required-features = ["zk"]
 name = "zk_p2_wrap"
 required-features = ["zk"]
 
+[[example]]
+name = "zk_p2_oracle"
+required-features = ["zk"]
+
 [[bin]]
 name = "proof_breakdown"
 path = "scripts/proof_breakdown.rs"

@@ -95,6 +95,9 @@ impl<S: HashSuite> CompactChallenger<S> {
     }
 
     fn absorb(&mut self, bytes: &[u8]) {
+        if std::env::var_os("ZK_TLOG").is_some() {
+            eprintln!("TLOG O {}", bytes.iter().map(|b| alloc::format!("{b:02x}")).collect::<alloc::string::String>());
+        }
         self.words_left = 0;
         for byte in bytes {
             self.buffer.push(*byte);
@@ -131,12 +134,16 @@ impl<S: HashSuite> CompactChallenger<S> {
         }
         let at = 4 * (SQUEEZE_WORDS - self.words_left);
         self.words_left -= 1;
-        u32::from_le_bytes([
+        let w = u32::from_le_bytes([
             self.state[at],
             self.state[at + 1],
             self.state[at + 2],
             self.state[at + 3],
-        ])
+        ]);
+        if std::env::var_os("ZK_TLOG").is_some() {
+            eprintln!("TLOG W {w:08x}");
+        }
+        w
     }
 
     /// A copy of the transcript state.
