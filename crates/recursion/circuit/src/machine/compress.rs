@@ -31,6 +31,13 @@ pub enum PublicValuesOutputDigest {
     /// The child committed a root digest; commit it (the outer circuit over
     /// the wrap proof).
     Root,
+    /// The child committed a reduce digest; commit the statement alone: the
+    /// root digest and the fields it covers (application key,
+    /// committed-value digest, exit code and recursion root), the
+    /// completeness and execution-shard flags as the constant one, and zero in
+    /// every other slot.  The zk compact shrink's program: its public values
+    /// then reveal nothing of the execution beyond the statement.
+    ReduceToStatement,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

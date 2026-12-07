@@ -340,6 +340,13 @@ pub struct ZeroCheckPoly<'a, F: Field, K: Field, EF: ExtensionField<F>, A> {
     /// boolean base-field rows, false once the rows are folded (after the
     /// univariate skip).
     c0_vanishes: bool,
+    /// The zk shard's constraint weight: the equality table cut at the
+    /// chip's constrained height, one value per held row, folded with the
+    /// cells.  Empty except on the zk ring, where the constraint part of the
+    /// round polynomial is `Σ_rows W(row)·C(row)` in place of
+    /// `Σ_rows eq(ζ, row)·C(row)` and no padded-row correction applies (`W`
+    /// is zero past the constrained height).  See [`crate::shard_level::zk`].
+    constraint_weight: Vec<EF>,
     _marker: PhantomData<A>,
 }
 
@@ -390,8 +397,22 @@ where
             padded_row_adjustment,
             virtual_geq,
             c0_vanishes: true,
+            constraint_weight: Vec::new(),
             _marker: PhantomData,
         }
+    }
+
+    /// Weigh the constraint part by `weight` (one value per held row, the zk
+    /// shard's cut equality table) instead of the anchor's equality
+    /// polynomial; an empty `weight` keeps the equality polynomial.
+    #[must_use]
+    pub(crate) fn with_constraint_weight(mut self, weight: Vec<EF>) -> Self {
+        assert!(
+            weight.is_empty() || weight.len() == self.num_real_entries,
+            "one constraint weight per held row"
+        );
+        self.constraint_weight = weight;
+        self
     }
 
     /// Mark the rows as folded, so no round drops the `X = 0` constraint
@@ -439,6 +460,15 @@ where
         let last = self.zeta[dim - 1];
         let rest_point = &self.zeta[..dim - 1];
         let partial = partial_lagrange_prefix(rest_point, num_real.div_ceil(2));
+
+        if !self.constraint_weight.is_empty() {
+            let (g, c) = self.accumulate_weighted_y_tuples(
+                &partial,
+                &self.constraint_weight,
+                is_first_round && self.c0_vanishes,
+            );
+            return self.finalize_weighted_round_poly(claim, last, g, c);
+        }
 
         let compute_y3 = zerocheck_eq_root(last).is_none();
         let is_first_round = is_first_round && self.c0_vanishes;
@@ -556,6 +586,122 @@ where
             )
     }
 
+    /// The zk shard's per-pair accumulators at `X ∈ {0, 2, 3, 4}`: the
+    /// openings part `Σ_pairs eq_rest(pair) · G(row_X)` (as
+    /// [`Self::accumulate_y_tuple_host`]) and the constraint part
+    /// `Σ_pairs W_pair(X) · C(row_X)` with `W_pair(X)` the pair's two weights
+    /// interpolated linearly, zero past the held rows.  The weight is a
+    /// generic multilinear, so the eq-root reconstruction does not apply and
+    /// `X = 3` is always computed.
+    fn accumulate_weighted_y_tuples(
+        &self,
+        partial: &[EF],
+        weight: &[EF],
+        is_first_round: bool,
+    ) -> ([EF; 4], [EF; 4]) {
+        let num_real = self.num_real_entries;
+        let nm = self.num_main_cols;
+        let np = self.num_prep_cols;
+        let num_pairs = num_real.div_ceil(2);
+        let half = EF::from_u64(2).inverse();
+        let half_cell = K::from_u64(2).inverse();
+        let prep_cells = self.prep_cells.as_ref();
+
+        (0..num_pairs)
+            .into_par_iter()
+            .map_init(
+                || {
+                    (
+                        vec![K::ZERO; nm],
+                        vec![K::ZERO; nm],
+                        vec![K::ZERO; nm],
+                        vec![K::ZERO; nm],
+                        vec![K::ZERO; np],
+                        vec![K::ZERO; np],
+                        vec![K::ZERO; np],
+                        vec![K::ZERO; np],
+                    )
+                },
+                |(m0, m2, m3, m4, p0, p2, p3, p4), pair| {
+                    let eq = partial[pair];
+                    let row0 = 2 * pair;
+                    let row1 = 2 * pair + 1;
+                    let w0 = weight[row0];
+                    let w1 = if row1 < num_real { weight[row1] } else { EF::ZERO };
+                    let dw = w1 - w0;
+                    let w2 = w0 + dw.double();
+                    let w3 = w2 + dw;
+                    let w4 = w3 + dw;
+
+                    interp_pair(&self.main_cells, nm, num_real, row0, row1, m0, m2, m4);
+                    if np > 0 {
+                        let prep = prep_cells.expect("prep_cells present when np > 0");
+                        interp_pair(prep, np, num_real, row0, row1, p0, p2, p4);
+                    }
+                    for c in 0..nm {
+                        m3[c] = (m2[c] + m4[c]) * half_cell;
+                    }
+                    for c in 0..np {
+                        p3[c] = (p2[c] + p4[c]) * half_cell;
+                    }
+
+                    let g0 = self.gkr_batch(m0, p0);
+                    let g2 = self.gkr_batch(m2, p2);
+                    let g4 = g2 + g2 - g0;
+                    let g3 = (g2 + g4) * half;
+
+                    let c0 = if is_first_round || w0.is_zero() {
+                        EF::ZERO
+                    } else {
+                        self.eval_air_at_row(p0, m0)
+                    };
+                    let (c2, c3, c4) = if w0.is_zero() && w1.is_zero() {
+                        (EF::ZERO, EF::ZERO, EF::ZERO)
+                    } else {
+                        (
+                            self.eval_air_at_row(p2, m2),
+                            self.eval_air_at_row(p3, m3),
+                            self.eval_air_at_row(p4, m4),
+                        )
+                    };
+
+                    ([g0 * eq, g2 * eq, g3 * eq, g4 * eq], [c0 * w0, c2 * w2, c3 * w3, c4 * w4])
+                },
+            )
+            .reduce(
+                || ([EF::ZERO; 4], [EF::ZERO; 4]),
+                |(ga, ca), (gb, cb)| {
+                    (
+                        [ga[0] + gb[0], ga[1] + gb[1], ga[2] + gb[2], ga[3] + gb[3]],
+                        [ca[0] + cb[0], ca[1] + cb[1], ca[2] + cb[2], ca[3] + cb[3]],
+                    )
+                },
+            )
+    }
+
+    /// The zk shard's round polynomial from its accumulators: the openings
+    /// part scaled by `elf_X · eq_adjustment` plus the constraint part as
+    /// accumulated, `p(1) = claim − p(0)`, interpolated over `{0,1,2,3,4}`.
+    fn finalize_weighted_round_poly(
+        &self,
+        claim: EF,
+        last: EF,
+        g: [EF; 4],
+        c: [EF; 4],
+    ) -> UnivariatePolynomial<EF> {
+        let elf = [
+            EF::ONE - last,
+            last * EF::from_u64(3) - EF::ONE,
+            last * EF::from_u64(5) - EF::from_u64(2),
+            last * EF::from_u64(7) - EF::from_u64(3),
+        ];
+        let p = |i: usize| g[i] * (elf[i] * self.eq_adjustment) + c[i];
+        let p0 = p(0);
+        let ys = [p0, claim - p0, p(1), p(2), p(3)];
+        let xs = [EF::ZERO, EF::ONE, EF::from_u64(2), EF::from_u64(3), EF::from_u64(4)];
+        interpolate_univariate_polynomial(&xs, &ys)
+    }
+
     /// Analytic finalize (host-only, transcript-critical): scale the per-pair
     /// accumulators by `elf_X · eq_adjustment`, subtract the VirtualGeq
     /// padded-row correction, fix `y_1 = claim − y_0`, and Lagrange-interpolate
@@ -642,6 +788,11 @@ where
         let new_num_real = self.num_real_entries.div_ceil(2);
         let new_num_vars = self.num_variables - 1;
         let new_virtual_geq = self.virtual_geq.fix_last_variable(alpha);
+        let new_weight = if self.constraint_weight.is_empty() {
+            Vec::new()
+        } else {
+            fold_cells::<EF, EF>(&self.constraint_weight, 1, self.num_real_entries, alpha)
+        };
 
         let dim = self.zeta.len();
         let last = self.zeta[dim - 1];
@@ -665,6 +816,7 @@ where
                 padded_row_adjustment: self.padded_row_adjustment,
                 virtual_geq: new_virtual_geq,
                 c0_vanishes: false,
+                constraint_weight: new_weight,
                 _marker: PhantomData,
             };
         }
@@ -696,6 +848,7 @@ where
             padded_row_adjustment: self.padded_row_adjustment,
             virtual_geq: new_virtual_geq,
             c0_vanishes: false,
+            constraint_weight: new_weight,
             _marker: PhantomData,
         }
     }

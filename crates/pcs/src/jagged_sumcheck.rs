@@ -161,6 +161,63 @@ pub fn verify_jagged_reduction<C: p3_challenger::FieldChallenger<InnerVal>>(
     z_row: &[InnerChallenge],
     challenger: &mut C,
 ) -> Option<(Vec<InnerChallenge>, InnerChallenge, InnerChallenge)> {
+    let (z_star, w_at_z, current_claim) = verify_jagged_reduction_rounds(
+        proof,
+        packing,
+        r_row_per_chip,
+        y_per_chip,
+        z_col,
+        z_row,
+        challenger,
+    )?;
+    if current_claim != proof.q_at_z * w_at_z {
+        tracing::debug!("jagged sumcheck final identity failed");
+        return None;
+    }
+
+    Some((z_star, proof.q_at_z, w_at_z))
+}
+
+/// [`verify_jagged_reduction`] for the zk ring's masked reduction: the rounds
+/// are checked the same way, the proof's `q_at_z` must be zero (the zk
+/// reduction never sends it), and the final claim `q(z*)·w(z*) + ρ·h(z*)` is
+/// returned with `z*` and `w(z*)` for the hiding opening to bind (see
+/// [`crate::whir::zk`]).
+pub fn verify_jagged_reduction_zk<C: p3_challenger::FieldChallenger<InnerVal>>(
+    proof: &JaggedReductionProof<InnerChallenge>,
+    packing: &JaggedPacking<InnerVal>,
+    r_row_per_chip: &[Vec<InnerChallenge>],
+    y_per_chip: &[Vec<InnerChallenge>],
+    z_col: &[InnerChallenge],
+    z_row: &[InnerChallenge],
+    challenger: &mut C,
+) -> Option<(Vec<InnerChallenge>, InnerChallenge, InnerChallenge)> {
+    if proof.q_at_z != InnerChallenge::ZERO {
+        tracing::debug!("zk jagged reduction carries a q_at_z");
+        return None;
+    }
+    verify_jagged_reduction_rounds(
+        proof,
+        packing,
+        r_row_per_chip,
+        y_per_chip,
+        z_col,
+        z_row,
+        challenger,
+    )
+}
+
+/// The rounds of the jagged reduction and the packing checks, shared by the
+/// plain and the zk verifier: `(z*, w(z*), final claim)`.
+fn verify_jagged_reduction_rounds<C: p3_challenger::FieldChallenger<InnerVal>>(
+    proof: &JaggedReductionProof<InnerChallenge>,
+    packing: &JaggedPacking<InnerVal>,
+    r_row_per_chip: &[Vec<InnerChallenge>],
+    y_per_chip: &[Vec<InnerChallenge>],
+    z_col: &[InnerChallenge],
+    z_row: &[InnerChallenge],
+    challenger: &mut C,
+) -> Option<(Vec<InnerChallenge>, InnerChallenge, InnerChallenge)> {
     if proof.rounds.len() != packing.log_dense_size()
         || proof.eval_point.len() != packing.log_dense_size()
         || r_row_per_chip.len() != packing.chip_infos.len()
@@ -288,12 +345,7 @@ pub fn verify_jagged_reduction<C: p3_challenger::FieldChallenger<InnerVal>>(
         &z_star_rev,
     );
 
-    if current_claim != proof.q_at_z * w_at_z {
-        tracing::debug!("jagged sumcheck final identity failed");
-        return None;
-    }
-
-    Some((z_star, proof.q_at_z, w_at_z))
+    Some((z_star, w_at_z, current_claim))
 }
 
 // The jagged/zerocheck closing identity.

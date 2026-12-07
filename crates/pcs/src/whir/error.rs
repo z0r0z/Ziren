@@ -17,4 +17,8 @@ pub enum WhirVerifierError {
     TerminalMismatch,
     /// The proof's shape (message counts, final-poly length) is wrong.
     IncorrectShape(String),
+    /// A challenge of the zk opening under which a mask degenerates (a zero
+    /// batching challenge leaves the input oracle without its masks); the
+    /// proof may be honest, and the prover proves again.
+    DegenerateChallenge(String),
 }

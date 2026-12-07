@@ -323,6 +323,10 @@ pub enum WhirProfile {
     /// Size-oriented shrink schedule; hash selection belongs to the suite.
     #[cfg(feature = "compact-shrink")]
     CompactShrink,
+    /// The zero-knowledge compact shrink: the hiding opening of
+    /// [`crate::whir::zk`] under [`crate::whir::zk::zk_compact_whir_config`].
+    #[cfg(feature = "zk")]
+    ZkCompactShrink,
 }
 
 impl WhirProfile {
@@ -335,6 +339,19 @@ impl WhirProfile {
     pub const fn unique_decoding(self) -> bool {
         matches!(self, Self::Core | Self::Shrink)
     }
+
+    /// Whether the profile is the zero-knowledge one: its shard carries
+    /// random rows and masks, and its opening hides the committed cells.
+    pub const fn is_zk(self) -> bool {
+        #[cfg(feature = "zk")]
+        {
+            matches!(self, Self::ZkCompactShrink)
+        }
+        #[cfg(not(feature = "zk"))]
+        {
+            false
+        }
+    }
 }
 
 /// The schedule of `profile` at stacking height `lsh`.
@@ -346,6 +363,8 @@ pub fn whir_config_for_profile(profile: WhirProfile, lsh: usize) -> WhirConfig {
         WhirProfile::Wrap => wrap_whir_config(lsh),
         #[cfg(feature = "compact-shrink")]
         WhirProfile::CompactShrink => super::compact_params::compact_whir_config(lsh),
+        #[cfg(feature = "zk")]
+        WhirProfile::ZkCompactShrink => super::zk::zk_compact_whir_config(lsh),
     }
 }
 
@@ -666,7 +685,7 @@ fn size_tuned_whir_config_for_target(
 /// width-1 form is the one the round-0 engine and the device upload read
 /// (one stripe per `Arc<Mle>`, each `2^log_stacking_height` values), so it
 /// is kept as the committed representation.
-fn split_stripes_to_polys(stripes: &[Arc<Mle<JaggedVal>>]) -> Vec<Arc<Mle<JaggedVal>>> {
+pub(crate) fn split_stripes_to_polys(stripes: &[Arc<Mle<JaggedVal>>]) -> Vec<Arc<Mle<JaggedVal>>> {
     use p3_maybe_rayon::prelude::*;
     let mut polys = Vec::new();
     for stripe in stripes {

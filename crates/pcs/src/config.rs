@@ -369,6 +369,83 @@ pub trait WhirRing: StarkGenericConfig {
         rounds: alloc::vec::Vec<crate::jagged_pcs::jagged::JaggedOpenRound<'_, Self::WhirMmcs>>,
         challenger: &mut Self::Challenger,
     ) -> crate::shard_level::shard_proof::EvaluationProof;
+
+    /// [`Self::commit_multilinears`] for the MAIN round of a shard, which
+    /// [`crate::shard_level::prover::commit_traces`] calls on a ring whose
+    /// challenger is not the inner one.  The two coincide on every ring but
+    /// the zk compact shrink ring, whose main round alone carries the
+    /// randomness that hides the opening ([`crate::whir::zk`]).
+    fn commit_main_multilinears(
+        chip_traces: &[crate::jagged_pcs::jagged::ChipTraceView],
+        pin: Option<crate::jagged::AreaPin>,
+    ) -> crate::jagged_pcs::jagged::PrecomputedJaggedCommitGeneric<Self::WhirMmcs> {
+        Self::commit_multilinears(chip_traces, pin)
+    }
+
+    /// The zk ring's jagged open: [`Self::prove_jagged_open`] with the
+    /// shard's claims on the mask region and the region's layout
+    /// ([`crate::zk_mask`]).  Only the zk compact shrink ring implements it.
+    fn prove_jagged_open_zk(
+        z_row: &[crate::InnerChallenge],
+        rounds: alloc::vec::Vec<crate::jagged_pcs::jagged::JaggedOpenRound<'_, Self::WhirMmcs>>,
+        zk_claims: &[crate::zk_mask::ZkCellClaim<crate::InnerChallenge>],
+        zk_layout: &crate::zk_mask::ZkCellLayout,
+        challenger: &mut Self::Challenger,
+    ) -> crate::shard_level::shard_proof::EvaluationProof {
+        let _ = (z_row, rounds, zk_claims, zk_layout, challenger);
+        unreachable!("only the zk compact shrink ring opens with cell claims")
+    }
+}
+
+/// The stacked input of a jagged commit, the part of
+/// [`WhirRing::commit_multilinears`] before anything is committed: the
+/// packing, the dense polynomial's `DEFAULT_BATCH_SIZE`-wide interleaves and
+/// the round's geometry.
+pub struct JaggedCommitInput {
+    pub packing: crate::jagged::JaggedPacking<crate::InnerVal>,
+    pub interleaved_mles: alloc::vec::Vec<std::sync::Arc<crate::whir::mle::Mle<crate::jagged_pcs::JaggedVal>>>,
+    pub chip_dims: alloc::vec::Vec<(usize, u32)>,
+    pub area: usize,
+    pub log_stacking_height: u32,
+}
+
+/// Pack `chip_traces` as one dense jagged polynomial under `pin` and stack it
+/// into stripes, as the default [`WhirRing::commit_multilinears`] does before
+/// it encodes them.
+pub fn jagged_commit_input(
+    chip_traces: &[crate::jagged_pcs::jagged::ChipTraceView],
+    pin: Option<crate::jagged::AreaPin>,
+) -> JaggedCommitInput {
+    use p3_matrix::dense::RowMajorMatrix;
+
+    let mut packing =
+        crate::jagged::compute_jagged_metadata_pinned::<crate::InnerVal>(chip_traces, pin);
+    if packing.dense_len == 0 {
+        packing.dense_len = 1;
+    }
+    let dense_q =
+        crate::jagged::materialize_dense_jagged::<crate::InnerVal>(chip_traces, packing.dense_len);
+    assert_eq!(
+        dense_q.len(),
+        packing.dense_len,
+        "materialize_dense_jagged produced {} cells for a dense_len of {}",
+        dense_q.len(),
+        packing.dense_len,
+    );
+    let dense_traces = alloc::vec![(
+        alloc::string::String::from("<jagged-dense>"),
+        RowMajorMatrix::new(dense_q, 1)
+    )];
+    let (mles, chip_dims) = crate::jagged_pcs::chips_to_mles_owned(dense_traces);
+    let total_entries: usize = mles.iter().map(|m| m.guts().total_len()).sum();
+    let log_stacking_height = crate::jagged_pcs::pick_log_stacking_height(total_entries);
+    let area = total_entries.next_multiple_of(1usize << log_stacking_height);
+    let interleaved_mles = crate::whir::stripes::interleave_multilinears_with_fixed_rate(
+        crate::jagged_pcs::DEFAULT_BATCH_SIZE,
+        mles,
+        log_stacking_height,
+    );
+    JaggedCommitInput { packing, interleaved_mles, chip_dims, area, log_stacking_height }
 }
 
 /// The WHIR jagged-PCS commitment type for a `WhirRing`
