@@ -1569,3 +1569,265 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
     }
     cfg
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shrink::{compact_mmcs, CompactChallenger, CompactMmcs, Keccak256Suite};
+    use crate::whir::jagged::whir_config_for_fold_schedule;
+    use crate::whir::stripes::interleave_multilinears_with_fixed_rate;
+    use crate::zk_mask::LibraMask;
+    use p3_dft::Radix2DitParallel;
+
+    type Mmcs = CompactMmcs<Keccak256Suite>;
+    type Ch = CompactChallenger<Keccak256Suite>;
+    const LSH: usize = 11;
+    const JAGGED_AT: usize = 0;
+    const BLINDS_AT: usize = 320;
+
+    fn config() -> WhirConfig {
+        let mut cfg = whir_config_for_fold_schedule(LSH, &[4, 3, 3], 1);
+        for rp in cfg.round_parameters.iter_mut() {
+            rp.num_queries = 5;
+            rp.ood_samples = 2;
+            rp.queries_pow_bits = 2;
+            rp.pow_bits = alloc::vec![1; rp.folding_factor];
+        }
+        cfg.final_queries = 5;
+        cfg.final_pow_bits = 2;
+        cfg.batch_pow_bits = 3;
+        cfg
+    }
+
+    fn rand_ef(rng: &mut StdRng) -> EF {
+        let c: Vec<F> = (0..EF_DIM).map(|_| F::from_u32(rng.gen::<u32>() >> 2)).collect();
+        ef_from_base(&c)
+    }
+
+    fn commit_round(
+        rng: &mut StdRng,
+        stripes: usize,
+        main: bool,
+    ) -> (Vec<Vec<F>>, JaggedWhirProverDataGeneric<Mmcs>) {
+        let cells: Vec<Vec<F>> = (0..stripes)
+            .map(|_| (0..1usize << LSH).map(|_| F::from_u32(rng.gen::<u32>() >> 2)).collect())
+            .collect();
+        let interleaves = interleave_multilinears_with_fixed_rate(
+            crate::jagged_pcs::DEFAULT_BATCH_SIZE,
+            cells.iter().map(|stripe| Arc::new(Mle::from_values(stripe.clone()))).collect(),
+            LSH as u32,
+        );
+        let (_, data) = commit_zk_whir_round::<Mmcs, Radix2DitParallel<F>>(
+            &interleaves,
+            Vec::new(),
+            stripes << LSH,
+            LSH as u32,
+            compact_mmcs::<Keccak256Suite>(),
+            Arc::new(Radix2DitParallel::default()),
+            config(),
+            main,
+        );
+        (cells, data)
+    }
+
+    struct Instance {
+        prep: JaggedWhirProverDataGeneric<Mmcs>,
+        main: JaggedWhirProverDataGeneric<Mmcs>,
+        point: Vec<EF>,
+        /// `q(z*) = Σ_j eq(bp, j)·S_j(sp)`.
+        dense: EF,
+    }
+
+    fn instance(seed: u64, zero_last: bool) -> Instance {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (prep_cells, prep) = commit_round(&mut rng, 3, false);
+        let (main_cells, main) = commit_round(&mut rng, 2, true);
+        let mut point: Vec<EF> = (0..LSH + 3).map(|_| rand_ef(&mut rng)).collect();
+        if zero_last {
+            // eq(bp, 4) = 0: stripe 4, the main round's last, gets no weight
+            // in the jagged identity.
+            point[LSH + 2] = EF::ZERO;
+        }
+        let eq_sp = eq_lsb(&point[..LSH]);
+        let eq_bp = eq_lsb(&point[LSH..]);
+        let dense = prep_cells
+            .iter()
+            .chain(main_cells.iter())
+            .enumerate()
+            .map(|(j, stripe)| eq_bp[j] * eq_weighted_sum(&eq_sp, stripe))
+            .sum();
+        Instance { prep, main, point, dense }
+    }
+
+    /// A claim on a few cells past the blinds, as a shard hands the opening.
+    fn shard_claims(inst: &Instance) -> Vec<ZkCellClaim<EF>> {
+        let region = zk_region(&inst.main);
+        let weights: Vec<(usize, EF)> =
+            (0..4).map(|k| (600 + 7 * k, EF::from_u32(11 + k as u32))).collect();
+        alloc::vec![ZkCellClaim {
+            value: crate::zk_mask::claim_over_cells::<F, EF>(&weights, region),
+            weights,
+        }]
+    }
+
+    fn jagged(inst: &Instance) -> ZkJaggedInput {
+        let region = zk_region(&inst.main);
+        let mask = LibraMask::<EF>::from_cells(&region[JAGGED_AT..JAGGED_AT + 320], 2);
+        let (rho, w_at_z) = (EF::from_u32(1234), EF::from_u32(5678));
+        ZkJaggedInput {
+            rho,
+            w_at_z,
+            jagged_offset: JAGGED_AT,
+            blind_offset: BLINDS_AT,
+            final_claim: w_at_z * inst.dense + rho * mask.evaluate(&inst.point),
+        }
+    }
+
+    fn open(inst: &Instance) -> StackedWhirProof<F, EF, Mmcs> {
+        open_zk_whir_rounds::<Ch, Mmcs, _, _>(
+            &[&inst.prep, &inst.main],
+            inst.point.clone(),
+            &shard_claims(inst),
+            jagged(inst),
+            &mut Ch::new(),
+            compact_mmcs::<Keccak256Suite>(),
+            Arc::new(Radix2DitParallel::<F>::default()),
+            Arc::new(Radix2DitParallel::<EF>::default()),
+            config(),
+        )
+    }
+
+    fn verify_with(
+        inst: &Instance,
+        proof: &StackedWhirProof<F, EF, Mmcs>,
+        claims: &[ZkCellClaim<EF>],
+        jagged: ZkJaggedInput,
+    ) -> Result<(), WhirVerifierError> {
+        verify_zk_whir_rounds::<Ch, Mmcs>(
+            compact_mmcs::<Keccak256Suite>(),
+            config(),
+            LSH as u32,
+            &[inst.prep.stacked_data.commitment.clone(), inst.main.stacked_data.commitment.clone()],
+            &[3 << LSH, 2 << LSH],
+            &inst.point,
+            proof,
+            claims,
+            jagged,
+            &mut Ch::new(),
+        )
+    }
+
+    fn verify(inst: &Instance, proof: &StackedWhirProof<F, EF, Mmcs>) -> Result<(), WhirVerifierError> {
+        verify_with(inst, proof, &shard_claims(inst), jagged(inst))
+    }
+
+    /// A preprocessed round commits `X^T·data_b(X)` deterministically; a main
+    /// round draws fresh seeds and masks on every commit.
+    #[test]
+    fn rounds_commit_the_hiding_rows() {
+        let (_, prep) = commit_round(&mut StdRng::seed_from_u64(1), 3, false);
+        let (_, again) = commit_round(&mut StdRng::seed_from_u64(1), 3, false);
+        assert_eq!(again.stacked_data.commitment, prep.stacked_data.commitment);
+        let (_, main) = commit_round(&mut StdRng::seed_from_u64(2), 2, true);
+        let (_, other) = commit_round(&mut StdRng::seed_from_u64(2), 2, true);
+        assert_ne!(other.stacked_data.commitment, main.stacked_data.commitment);
+        assert_ne!(zk_region(&other), zk_region(&main));
+    }
+
+    /// An honest opening verifies; every value it carries, the jagged claim,
+    /// the blinded stripe values and every cell claim are bound.
+    #[test]
+    fn zk_opening_round_trip_and_mutations() {
+        let inst = instance(7, false);
+        let proof = open(&inst);
+        let stages = zk_stages(&config(), LSH);
+        assert_eq!(verify(&inst, &proof), Ok(()));
+        assert_eq!(proof.batch_evaluations.len(), 2);
+        assert_eq!(proof.batch_evaluations[0].len(), 5, "one blinded value per stripe");
+        assert_eq!(proof.batch_evaluations[1].len(), stages.len() + 1);
+
+        let mut bad = jagged(&inst);
+        bad.final_claim += EF::ONE;
+        assert!(verify_with(&inst, &proof, &shard_claims(&inst), bad).is_err(), "jagged claim");
+        let mut bad = jagged(&inst);
+        bad.rho += EF::ONE;
+        assert!(verify_with(&inst, &proof, &shard_claims(&inst), bad).is_err(), "jagged rho");
+        let mut bad = jagged(&inst);
+        bad.w_at_z += EF::ONE;
+        assert!(verify_with(&inst, &proof, &shard_claims(&inst), bad).is_err(), "w(z*)");
+        let mut claims = shard_claims(&inst);
+        claims[0].value += EF::ONE;
+        assert!(verify_with(&inst, &proof, &claims, jagged(&inst)).is_err(), "cell claim");
+        assert!(verify_with(&inst, &proof, &[], jagged(&inst)).is_err(), "a dropped claim");
+
+        for list in 0..2 {
+            for k in 0..proof.batch_evaluations[list].len() {
+                let mut bad = proof.clone();
+                bad.batch_evaluations[list][k] += EF::ONE;
+                assert!(verify(&inst, &bad).is_err(), "batch value {list}/{k}");
+            }
+        }
+        let mut bad = proof.clone();
+        bad.batch_grinding_witness += F::ONE;
+        let _ = verify(&inst, &bad).expect_err("batching grind");
+        for r in 0..proof.whir_proof.round_query_openings.len() {
+            let mut bad = proof.clone();
+            bad.whir_proof.round_query_openings[r].leaves[0].values[0][0] += F::ONE;
+            assert!(verify(&inst, &bad).is_err(), "query leaf round {r}");
+        }
+        let mut bad = proof.clone();
+        bad.whir_proof.round_query_openings[0].leaves[1].values[1][0] += F::ONE;
+        assert!(verify(&inst, &bad).is_err(), "main-round leaf");
+        for r in 0..proof.whir_proof.round_ood_answers.len() {
+            let mut bad = proof.clone();
+            bad.whir_proof.round_ood_answers[r][0] += EF::ONE;
+            assert!(verify(&inst, &bad).is_err(), "ood {r}");
+        }
+        for r in 0..proof.whir_proof.round_sumcheck_polys.len() {
+            let mut bad = proof.clone();
+            bad.whir_proof.round_sumcheck_polys[r][0].0[1] += EF::ONE;
+            assert!(verify(&inst, &bad).is_err(), "fold message {r}");
+        }
+        for k in [0, stages.last().unwrap().seeds, proof.whir_proof.final_poly.len() - 1] {
+            let mut bad = proof.clone();
+            bad.whir_proof.final_poly[k] += EF::ONE;
+            assert!(verify(&inst, &bad).is_err(), "disclosed {k}");
+        }
+    }
+
+    /// A batch point with `eq(bp, last stripe) = 0` takes the main round's
+    /// last stripe out of the jagged identity but not out of `G`: the
+    /// opening still verifies and still binds every value.
+    #[test]
+    fn a_zero_last_stripe_coefficient_is_harmless() {
+        let inst = instance(13, true);
+        assert_eq!(eq_lsb(&inst.point[LSH..])[4], EF::ZERO);
+        let proof = open(&inst);
+        assert_eq!(verify(&inst, &proof), Ok(()));
+        let mut bad = jagged(&inst);
+        bad.final_claim += EF::ONE;
+        assert!(verify_with(&inst, &proof, &shard_claims(&inst), bad).is_err());
+        let mut bad = proof.clone();
+        bad.batch_evaluations[0][4] += EF::ONE;
+        assert!(verify(&inst, &bad).is_err(), "the last stripe's value is still bound by G");
+    }
+
+    /// Two openings of the same cells at the same point share nothing the
+    /// verifier sees but the claims.
+    #[test]
+    fn zk_openings_are_randomised() {
+        let a = instance(11, false);
+        let b = instance(11, false);
+        assert_eq!(a.dense, b.dense);
+        let pa = open(&a);
+        let pb = open(&b);
+        assert_eq!(verify(&a, &pa), Ok(()));
+        assert_eq!(verify(&b, &pb), Ok(()));
+        for k in 0..5 {
+            assert_ne!(pa.batch_evaluations[0][k], pb.batch_evaluations[0][k]);
+        }
+        assert_ne!(pa.whir_proof.final_poly, pb.whir_proof.final_poly);
+        assert_ne!(pa.whir_proof.round_ood_answers, pb.whir_proof.round_ood_answers);
+        assert!(verify(&a, &pb).is_err(), "a proof binds its own commitment");
+    }
+}

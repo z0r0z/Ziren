@@ -676,3 +676,181 @@ where
         ),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::air::{AirLookup, BaseAirBuilder, LookupScope};
+    use crate::lookup::LookupKind;
+    use crate::shard_level::test_machine::{MockProgram, MockRecord};
+    use crate::shard_level::univariate_skip::sum_over_domain;
+    use p3_air::{BaseAir, WindowAccess};
+    use p3_field::extension::QuinticTrinomialExtensionField;
+    use p3_koala_bear::KoalaBear;
+    use rand::{Rng, SeedableRng};
+
+    type F = KoalaBear;
+    type EF = QuinticTrinomialExtensionField<F>;
+
+    fn rand_ef(rng: &mut impl Rng) -> EF {
+        EF::from_basis_coefficients_iter((0..5).map(|_| F::from_u32(rng.gen::<u32>() % 0x7f00_0001)))
+            .unwrap()
+    }
+
+    /// `(x − 1)(x − 2)(x − 3) = 0` and `y = x²`: the zero row violates the
+    /// first, and a random row violates both.
+    #[derive(Clone)]
+    struct CubicAir;
+    impl<T> BaseAir<T> for CubicAir {
+        fn width(&self) -> usize {
+            2
+        }
+    }
+    impl<AB: BaseAirBuilder> Air<AB> for CubicAir {
+        fn eval(&self, builder: &mut AB) {
+            let main = builder.main();
+            let row = main.current_slice();
+            let x: AB::Expr = row[0].into();
+            let y: AB::Expr = row[1].into();
+            let one = AB::Expr::ONE;
+            let two = one.clone() + one.clone();
+            let three = two.clone() + one.clone();
+            builder.assert_zero((x.clone() - one) * (x.clone() - two) * (x.clone() - three));
+            builder.assert_zero(y - x.clone() * x.clone());
+            builder
+                .send(AirLookup::new(vec![x], AB::Expr::ONE, LookupKind::Byte), LookupScope::Local);
+        }
+    }
+    impl MachineAir<F> for CubicAir {
+        type Record = MockRecord;
+        type Program = MockProgram;
+        type Error = std::convert::Infallible;
+        fn name(&self) -> String {
+            "Cubic".to_string()
+        }
+        fn generate_trace(
+            &self,
+            _input: &MockRecord,
+            _output: &mut MockRecord,
+        ) -> Result<p3_matrix::dense::RowMajorMatrix<F>, Self::Error> {
+            unreachable!("not used by this test")
+        }
+        fn included(&self, _shard: &MockRecord) -> bool {
+            true
+        }
+    }
+
+    fn eq_row(zeta: &[EF], r: usize) -> EF {
+        zeta.iter()
+            .enumerate()
+            .map(|(i, &z)| if (r >> i) & 1 == 1 { z } else { EF::ONE - z })
+            .product()
+    }
+
+    /// The zk skip message against its definition, for constrained heights
+    /// on and off the 16-row blocks, with ten random rows that violate every
+    /// constraint: (a) at a random point it is
+    /// `Σ_x eq(ζ_hi, x)·(cut_x(z)·C_x(z) + eq#(ζ_lo, z)·T_x(z))`; (b) its sum
+    /// over the subgroup is the cut multilinear claim
+    /// `Σ_r eq(ζ, r)·([r < h]·C_r + T_r)`, which the real rows reduce to the
+    /// openings' batch.  (An unsatisfied real row is caught by the rounds
+    /// after the skip and the final check, not by the subgroup sum: see the
+    /// shard-level tests.)
+    #[test]
+    fn zk_skip_round_poly_matches_its_definition() {
+        const N: usize = 7;
+        const W: usize = 2;
+        const R: usize = 10;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(41);
+        for h in [37usize, 48, 21, 64] {
+            let committed = h + R;
+            let mut cells = Vec::with_capacity(committed * W);
+            for _ in 0..h {
+                let x = F::from_u32(1 + rng.gen::<u32>() % 3);
+                cells.extend([x, x * x]);
+            }
+            for _ in 0..R * W {
+                cells.push(F::from_u32(rng.gen::<u32>() % 0x7f00_0001));
+            }
+            let chip = Chip::new(CubicAir);
+            let pv: Vec<F> = Vec::new();
+            let alpha = rand_ef(&mut rng);
+            let beta = rand_ef(&mut rng);
+            let gkr_powers = [beta, beta * beta];
+            let zeta: Vec<EF> = (0..N).map(|_| rand_ef(&mut rng)).collect();
+            let cut = CutWeight::new(&zeta, h);
+            let skip = |cells: &[F]| {
+                skip_round_poly_zk::<F, EF, CubicAir>(
+                    &ZkSkipChipInput {
+                        chip: &chip,
+                        main_cells: cells,
+                        num_main_cols: W,
+                        prep_cells: None,
+                        num_prep_cols: 0,
+                        committed,
+                        prep_height: 0,
+                        gkr_powers: &gkr_powers,
+                    },
+                    alpha,
+                    &pv,
+                    &zeta,
+                    &cut,
+                )
+            };
+            let s = skip(&cells);
+            let cell = |cells: &[F], r: usize, c: usize| -> EF {
+                if r < committed {
+                    EF::from(cells[r * W + c])
+                } else {
+                    EF::ZERO
+                }
+            };
+            let constraints = |row: &[EF]| -> EF {
+                eval_air_constraints_at_row::<F, EF, EF, CubicAir>(&chip, alpha, &pv, &[], row)
+            };
+            let batch = |row: &[EF]| -> EF { row[0] * gkr_powers[0] + row[1] * gkr_powers[1] };
+
+            // (a)
+            let z = rand_ef(&mut rng);
+            let l = lagrange_weights::<F, EF>(z);
+            let eq_lo = eq_low_bits(&zeta[..SKIP_BITS]);
+            let eq_sharp_z: EF = eq_lo.iter().zip(l.iter()).map(|(&a, &b)| a * b).sum();
+            let mut expected = EF::ZERO;
+            for x in 0..(1usize << (N - SKIP_BITS)) {
+                let eq_hi: EF = zeta[SKIP_BITS..]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| if (x >> j) & 1 == 1 { v } else { EF::ONE - v })
+                    .product();
+                let row: Vec<EF> = (0..W)
+                    .map(|c| (0..SKIP_SIZE).map(|b| l[b] * cell(&cells, SKIP_SIZE * x + b, c)).sum())
+                    .collect();
+                let t: EF = (0..SKIP_SIZE)
+                    .map(|b| {
+                        let r = SKIP_SIZE * x + b;
+                        l[b] * batch(&[cell(&cells, r, 0), cell(&cells, r, 1)])
+                    })
+                    .sum();
+                let cut_x: EF = (0..SKIP_SIZE)
+                    .filter(|&b| SKIP_SIZE * x + b < h)
+                    .map(|b| eq_lo[b] * l[b])
+                    .sum();
+                expected += eq_hi * (cut_x * constraints(&row) + eq_sharp_z * t);
+            }
+            assert_eq!(s.eval_at_point(z), expected, "h {h}: s(z) differs from its definition");
+
+            // (b)
+            let mut claim = EF::ZERO;
+            let mut openings = EF::ZERO;
+            for r in 0..(1usize << N) {
+                let row = [cell(&cells, r, 0), cell(&cells, r, 1)];
+                let cut_r = if r < h { constraints(&row) } else { EF::ZERO };
+                claim += eq_row(&zeta, r) * (cut_r + batch(&row));
+                openings += eq_row(&zeta, r) * batch(&row);
+            }
+            assert_eq!(sum_over_domain(&s.coefficients), claim, "h {h}: the subgroup sum");
+            assert_eq!(claim, openings, "h {h}: real rows satisfy the AIR");
+
+        }
+    }
+}
