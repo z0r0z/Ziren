@@ -121,6 +121,10 @@ type_complexity = "allow"
 name = "zk_shrink"
 required-features = ["zk"]
 
+[[example]]
+name = "zk_p2_wrap"
+required-features = ["zk"]
+
 [[bin]]
 name = "proof_breakdown"
 path = "scripts/proof_breakdown.rs"
