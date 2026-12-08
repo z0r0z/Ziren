@@ -65,6 +65,8 @@ pub mod zerocheck_zk;
 pub mod jagged_zk;
 #[cfg(test)]
 mod zc_zk_tests;
+#[cfg(test)]
+mod zk_constraint_diff_tests;
 
 pub use types::*;
 use zkm_pcs::{
