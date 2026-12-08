@@ -57,6 +57,8 @@ pub mod whir_circuit;
 pub mod zk_whir_circuit;
 #[cfg(feature = "zk")]
 pub mod zk_whir_replay;
+#[cfg(feature = "zk")]
+pub mod zk_shard;
 pub mod witness;
 pub mod zerocheck;
 pub mod zerocheck_zk;

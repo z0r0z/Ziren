@@ -103,10 +103,23 @@ where
     stages.verify_zerocheck(builder, input);
     stages.verify_opening(builder, input);
 
+    zk_statement::<C, H>(builder, &input.public_values)
+}
+
+
+/// The statement the child's public values must already be: flags one, digest the root digest of its fields, every
+/// other slot zero. Rebuilt from the bound fields so no free slot passes through.
+pub fn zk_statement<C, H>(builder: &mut Builder<C>, public_values: &[Felt<C::F>]) -> RecursionPublicValues<Felt<C::F>>
+where
+    C: CircuitConfig,
+    H: crate::hash::Poseidon2KoalaBearHasherVariable<C>,
+{
+    assert_eq!(public_values.len(), RECURSIVE_PROOF_NUM_PV_ELTS, "the zk wrap's public values are a statement");
+    let input_public_values = public_values;
     // The child's public values must already be a statement: flags one,
     // digest the root digest of its fields, every other slot zero.  Rebuild
     // it from the bound fields so no free slot passes through.
-    let pv: &RecursionPublicValues<Felt<C::F>> = input.public_values.as_slice().borrow();
+    let pv: &RecursionPublicValues<Felt<C::F>> = input_public_values.borrow();
     let one: Felt<C::F> = builder.eval(C::F::ONE);
     let zero: Felt<C::F> = builder.eval(C::F::ZERO);
     builder.assert_felt_eq(pv.is_complete, C::F::ONE);
@@ -125,8 +138,23 @@ where
         builder.assert_felt_eq(*a, *b);
     }
     // Every slot the statement zeroes must be zero in the child too.
-    for (r, c) in statement.into_iter().zip(input.public_values.iter()) {
+    for (r, c) in statement.into_iter().zip(input_public_values.iter()) {
         builder.assert_felt_eq(r, *c);
     }
     statement
+}
+
+/// The real step-4 verifier: the whole zk shard verifier ([`crate::zk_shard::verify_zk_shard`]) on the typed zk
+/// wrap proof, under the key baked into `key` (never parsed from the proof), then the statement.
+#[cfg(feature = "zk")]
+pub fn verify_zk_wrap_whole<H>(
+    builder: &mut Builder<zkm_recursion_compiler::config::InnerConfig>,
+    key: &crate::zk_shard::ZkShardKey,
+    proof: &crate::zk_shard::ZkShardVariables,
+) -> RecursionPublicValues<Felt<p3_koala_bear::KoalaBear>>
+where
+    H: crate::hash::Poseidon2KoalaBearHasherVariable<zkm_recursion_compiler::config::InnerConfig>,
+{
+    crate::zk_shard::verify_zk_shard(builder, key, proof);
+    zk_statement::<zkm_recursion_compiler::config::InnerConfig, H>(builder, &proof.public_values)
 }

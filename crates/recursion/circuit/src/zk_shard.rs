@@ -55,8 +55,9 @@ type Digest = [F; 8];
 
 /// Everything the program fixes. Built by [`ZkShardKey::new`] from the trusted key and a reference proof.
 pub struct ZkShardKey {
-    /// The shard's chips, in shard (name) order.
-    pub chips: Vec<MachineChip<SC, A>>,
+    /// The shrink machine and the shard's chips (indices into it), in shard (name) order.
+    pub machine: zkm_pcs::StarkMachine<SC, A>,
+    pub chip_idx: Vec<usize>,
     pub heights: Vec<usize>,
     pub constrained: Vec<usize>,
     pub max_log_row_count: usize,
@@ -420,6 +421,11 @@ impl Witnessable<C> for ZkShardValues {
 }
 
 impl ZkShardKey {
+    /// The shard's chips in shard order.
+    pub fn chips(&self) -> Vec<&MachineChip<SC, A>> {
+        self.chip_idx.iter().map(|&i| &self.machine.chips()[i]).collect()
+    }
+
     /// The program's constants from the trusted key `vk` and a reference proof (`reference`, already admitted by
     /// [`ZkShardValues::from_proof`]), whose chip heights and list shapes the program fixes. `max_log_row_count`,
     /// `machine_num_pv` and `has_pv_buses` are the zk machine's. Every key-side check of `verify_shard_zk` that does
@@ -431,19 +437,19 @@ impl ZkShardKey {
         machine_num_pv: usize,
         has_pv_buses: bool,
     ) -> Result<Self, String> {
-        use p3_challenger::CanObserve;
         let machine = A::shrink_machine(SC::default());
         let names: Vec<String> = reference.heights.keys().cloned().collect();
-        let mut chips: Vec<MachineChip<SC, A>> = Vec::new();
+        let mut chip_idx: Vec<usize> = Vec::new();
         for n in &names {
-            let chip = machine
-                .chips()
-                .iter()
-                .find(|c| c.name() == *n)
-                .ok_or_else(|| format!("the heights name a chip the machine does not have: {n}"))?;
-            chips.push(chip.clone());
+            chip_idx.push(
+                machine
+                    .chips()
+                    .iter()
+                    .position(|c| c.name() == *n)
+                    .ok_or_else(|| format!("the heights name a chip the machine does not have: {n}"))?,
+            );
         }
-        let refs: Vec<&MachineChip<SC, A>> = chips.iter().collect();
+        let refs: Vec<&MachineChip<SC, A>> = chip_idx.iter().map(|&i| &machine.chips()[i]).collect();
         let heights: Vec<usize> = reference.heights.values().copied().collect();
         let n = max_log_row_count;
         let num_pv = reference.public_values.len();
@@ -474,11 +480,10 @@ impl ZkShardKey {
         let mut ch = zkm_pcs::ZkPoseidon2Challenger::new();
         vk.observe_into(&mut ch);
         let sponge = ch.sponge().clone();
-        let _ = CanObserve::<F>::observe;
 
         // Heights (verify_shard_zk's prologue checks).
         let random_rows = zkm_pcs::shard_level::zk::zk_random_rows::<F, EF>();
-        let mut constrained = Vec::with_capacity(chips.len());
+        let mut constrained = Vec::with_capacity(refs.len());
         for (chip, &h) in refs.iter().zip(&heights) {
             zkm_pcs::shard_level::zk::check_zk_chip(*chip)?;
             if h > 1usize << n {
@@ -561,10 +566,12 @@ impl ZkShardKey {
             log_stacking_height: lsh,
         };
         let whir_config = <ZkPoseidon2 as WhirRing>::whir_config(lsh);
+        drop(refs);
         let template_kinds = reference.kinds();
         let template_lens = reference.lens();
         let key = Self {
-            chips,
+            machine,
+            chip_idx,
             heights,
             constrained,
             max_log_row_count: n,
@@ -596,7 +603,7 @@ impl ZkShardKey {
     /// proof failing the packing, area and width checks; a proof of other heights (or another list shape) may be
     /// accepted natively but has no witness in this program.
     pub fn admit(&self, v: &ZkShardValues) -> Result<(), String> {
-        let names: Vec<String> = self.chips.iter().map(|c| c.name()).collect();
+        let names: Vec<String> = self.chips().iter().map(|c| c.name()).collect();
         if v.heights.keys().cloned().collect::<Vec<_>>() != names
             || v.heights.values().copied().collect::<Vec<_>>() != self.heights
         {
@@ -625,7 +632,7 @@ impl ZkShardKey {
         if v.preceding_roots.len() != usize::from(self.prep_root.is_some()) {
             return Err("the bundle's rounds are not the machine's".into());
         }
-        for (chip, (o, name)) in self.chips.iter().zip(v.opened.chips.iter().zip(&names)) {
+        for (chip, (o, name)) in self.chips().into_iter().zip(v.opened.chips.iter().zip(&names)) {
             if o.main.local.len() != chip.width() || o.preprocessed.local.len() != chip.preprocessed_width() {
                 return Err(format!("opening width of {name}"));
             }
@@ -652,7 +659,7 @@ impl ZkShardKey {
 /// The zk shard verifier in the circuit; see the module documentation. Panics (at build time) only on a key whose
 /// shape the stages do not support.
 pub fn verify_zk_shard(builder: &mut Builder<C>, key: &ZkShardKey, v: &ZkShardVariables) {
-    let refs: Vec<&MachineChip<SC, A>> = key.chips.iter().collect();
+    let refs: Vec<&MachineChip<SC, A>> = key.chips();
     let n = key.max_log_row_count;
     let felt = |b: &mut Builder<C>, x: usize| -> Felt<F> { b.constant(F::from_usize(x)) };
 
