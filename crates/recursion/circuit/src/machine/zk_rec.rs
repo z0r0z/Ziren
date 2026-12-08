@@ -17,11 +17,8 @@
 //! [`PublicValuesOutputDigest::Root`] (child committed a root digest; commit
 //! it), so ZirenBlockVerifier's statement is unchanged.
 //!
-//! The zk shard verifier's stages are pluggable through [`ZkStageVerifiers`].
-//! Until the circuit ports land (branches zk-rec-gkr, zk-rec-zc, zk-rec-whir)
-//! the only implementation is [`PlaceholderStages`], which VERIFIES NOTHING.
-//! A program built with it is refused unless `ZKM_ZK_REC_ALLOW_PLACEHOLDER=1`
-//! is set, and it must never be pinned.
+//! The verifier is [`verify_zk_wrap_whole`]: the whole zk shard verifier
+//! (`crate::zk_shard`) under a key baked into the program.
 
 use std::borrow::Borrow;
 
@@ -31,81 +28,6 @@ use zkm_recursion_core::air::{RecursionPublicValues, RECURSIVE_PROOF_NUM_PV_ELTS
 use zkm_recursion_core::DIGEST_SIZE;
 
 use crate::{machine::root_public_values_digest, CircuitConfig};
-
-/// The zk wrap proof as the program reads it.  `proof` is the zk shard
-/// proof's field elements in the zk verifier's read order; the stage ports
-/// replace it with typed variables.
-pub struct ZkRecInputVariable<C: CircuitConfig> {
-    /// The zk wrap key's digest, constrained against the constant the
-    /// program was built for.
-    pub vk_digest: [Felt<C::F>; DIGEST_SIZE],
-    /// The zk wrap proof's public values (the statement).
-    pub public_values: [Felt<C::F>; RECURSIVE_PROOF_NUM_PV_ELTS],
-    /// The zk shard proof body.
-    pub proof: Vec<Felt<C::F>>,
-}
-
-/// One zk shard verifier, split by stage.  Each call observes into and draws
-/// from the same transcript, so the order below is the verifier's order.
-pub trait ZkStageVerifiers<C: CircuitConfig> {
-    /// Whether this implementation verifies anything (false for the stub).
-    const SOUND: bool;
-    /// Transcript setup: observe the key and the public values, the main
-    /// and random-row commitments.
-    fn observe_header(&self, builder: &mut Builder<C>, input: &ZkRecInputVariable<C>);
-    /// Masked LogUp-GKR (port: zk-rec-gkr).
-    fn verify_gkr(&self, builder: &mut Builder<C>, input: &ZkRecInputVariable<C>);
-    /// Masked zerocheck with univariate skip (port: zk-rec-zc).
-    fn verify_zerocheck(&self, builder: &mut Builder<C>, input: &ZkRecInputVariable<C>);
-    /// Jagged evaluation and hiding WHIR opening (port: zk-rec-whir).
-    fn verify_opening(&self, builder: &mut Builder<C>, input: &ZkRecInputVariable<C>);
-}
-
-/// PLACEHOLDER: verifies nothing.  For wiring and gas sizing only.
-pub struct PlaceholderStages;
-
-impl<C: CircuitConfig> ZkStageVerifiers<C> for PlaceholderStages {
-    const SOUND: bool = false;
-    fn observe_header(&self, _: &mut Builder<C>, _: &ZkRecInputVariable<C>) {}
-    fn verify_gkr(&self, _: &mut Builder<C>, _: &ZkRecInputVariable<C>) {}
-    fn verify_zerocheck(&self, _: &mut Builder<C>, _: &ZkRecInputVariable<C>) {}
-    fn verify_opening(&self, _: &mut Builder<C>, _: &ZkRecInputVariable<C>) {}
-}
-
-/// Verify the zk wrap proof and return the statement to commit.
-///
-/// `expected_vk_digest` is the zk wrap key's digest, baked into the program:
-/// the outer key thus fixes the inner key, and with it every height.
-pub fn verify_zk_wrap<C, H, V>(
-    builder: &mut Builder<C>,
-    input: &ZkRecInputVariable<C>,
-    expected_vk_digest: [C::F; DIGEST_SIZE],
-    stages: &V,
-) -> RecursionPublicValues<Felt<C::F>>
-where
-    C: CircuitConfig,
-    H: crate::hash::Poseidon2KoalaBearHasherVariable<C>,
-    V: ZkStageVerifiers<C>,
-{
-    if !V::SOUND {
-        assert!(
-            std::env::var("ZKM_ZK_REC_ALLOW_PLACEHOLDER").as_deref() == Ok("1"),
-            "zk_rec: placeholder stages verify nothing; set ZKM_ZK_REC_ALLOW_PLACEHOLDER=1 \
-             only for wiring runs, never for a pinned key"
-        );
-    }
-    for (v, e) in input.vk_digest.iter().zip(expected_vk_digest) {
-        builder.assert_felt_eq(*v, e);
-    }
-
-    stages.observe_header(builder, input);
-    stages.verify_gkr(builder, input);
-    stages.verify_zerocheck(builder, input);
-    stages.verify_opening(builder, input);
-
-    zk_statement::<C, H>(builder, &input.public_values)
-}
-
 
 /// The statement the child's public values must already be: flags one, digest the root digest of its fields, every
 /// other slot zero. Rebuilt from the bound fields so no free slot passes through.
@@ -151,10 +73,17 @@ pub fn verify_zk_wrap_whole<H>(
     builder: &mut Builder<zkm_recursion_compiler::config::InnerConfig>,
     key: &crate::zk_shard::ZkShardKey,
     proof: &crate::zk_shard::ZkShardVariables,
+    vk_root: [p3_koala_bear::KoalaBear; DIGEST_SIZE],
 ) -> RecursionPublicValues<Felt<p3_koala_bear::KoalaBear>>
 where
     H: crate::hash::Poseidon2KoalaBearHasherVariable<zkm_recursion_compiler::config::InnerConfig>,
 {
     crate::zk_shard::verify_zk_shard(builder, key, proof);
-    zk_statement::<zkm_recursion_compiler::config::InnerConfig, H>(builder, &proof.public_values)
+    let statement = zk_statement::<zkm_recursion_compiler::config::InnerConfig, H>(builder, &proof.public_values);
+    // The recursion root and a zero exit code are the program's, not only the on-chain check's.
+    for (v, e) in statement.vk_root.iter().zip(vk_root) {
+        builder.assert_felt_eq(*v, e);
+    }
+    builder.assert_felt_eq(statement.exit_code, p3_koala_bear::KoalaBear::ZERO);
+    statement
 }

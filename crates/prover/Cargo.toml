@@ -133,7 +133,7 @@ required-features = ["zk"]
 
 [[example]]
 name = "zk_rec_leg"
-required-features = ["zk", "compact-shrink"]
+required-features = ["zk-circuit"]
 
 [[example]]
 name = "zk_p2_wrap"
