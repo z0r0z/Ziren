@@ -26,7 +26,14 @@ fn peak() -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
+#[cfg(feature = "zk-test-hooks")]
+compile_error!("zk_rec_leg is a production prover: build it without zk-test-hooks");
+
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        println!("zk-test-hooks off");
+        return Ok(());
+    }
     zkm_core_machine::utils::setup_logger();
     let a: Vec<String> = std::env::args().skip(1).collect();
     anyhow::ensure!(a.len() == 2, "zk_rec_leg <zk wrap dir> <out dir>");
