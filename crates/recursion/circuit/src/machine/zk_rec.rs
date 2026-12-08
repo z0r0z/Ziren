@@ -79,11 +79,24 @@ where
     H: crate::hash::Poseidon2KoalaBearHasherVariable<zkm_recursion_compiler::config::InnerConfig>,
 {
     crate::zk_shard::verify_zk_shard(builder, key, proof);
-    let statement = zk_statement::<zkm_recursion_compiler::config::InnerConfig, H>(builder, &proof.public_values);
+    zk_statement_pinned::<zkm_recursion_compiler::config::InnerConfig, H>(builder, &proof.public_values, vk_root)
+}
+
+/// [`zk_statement`] with the recursion root and a zero exit code pinned as constants: the statement step 4 commits.
+pub fn zk_statement_pinned<C, H>(
+    builder: &mut Builder<C>,
+    public_values: &[Felt<C::F>],
+    vk_root: [C::F; DIGEST_SIZE],
+) -> RecursionPublicValues<Felt<C::F>>
+where
+    C: CircuitConfig,
+    H: crate::hash::Poseidon2KoalaBearHasherVariable<C>,
+{
+    let statement = zk_statement::<C, H>(builder, public_values);
     // The recursion root and a zero exit code are the program's, not only the on-chain check's.
     for (v, e) in statement.vk_root.iter().zip(vk_root) {
         builder.assert_felt_eq(*v, e);
     }
-    builder.assert_felt_eq(statement.exit_code, p3_koala_bear::KoalaBear::ZERO);
+    builder.assert_felt_eq(statement.exit_code, C::F::ZERO);
     statement
 }

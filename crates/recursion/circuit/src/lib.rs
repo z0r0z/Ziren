@@ -67,6 +67,12 @@ pub mod jagged_zk;
 mod zc_zk_tests;
 #[cfg(test)]
 mod zk_constraint_diff_tests;
+#[cfg(test)]
+mod zk_statement_tests;
+#[cfg(test)]
+mod zk_trace_fuzz_tests;
+#[cfg(test)]
+mod zk_challenger_prop_tests;
 
 pub use types::*;
 use zkm_pcs::{

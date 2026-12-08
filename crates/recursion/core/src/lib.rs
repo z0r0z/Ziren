@@ -20,6 +20,8 @@ mod zk_tests_keccak;
 mod zk_tests_p2;
 #[cfg(feature = "sys")]
 pub mod sys;
+#[cfg(test)]
+mod zk_fv_export;
 
 pub use runtime::*;
 
