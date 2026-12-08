@@ -66,6 +66,8 @@ pub struct ZkShardKey {
     pub num_pv: usize,
     pub has_pv_buses: bool,
     pub beta_seed_dim: usize,
+    /// The LogUp-GKR grinding bits, a constant of the key (never the build's environment).
+    pub gkr_grinding_bits: usize,
     pub layout: ZkCellLayout,
     /// The transcript after `vk.observe_into`.
     pub prefix_state: [F; 16],
@@ -579,6 +581,7 @@ impl ZkShardKey {
             num_pv,
             has_pv_buses,
             beta_seed_dim,
+            gkr_grinding_bits: zkm_pcs::logup_gkr::GKR_GRINDING_BITS,
             layout,
             prefix_state: sponge.sponge_state,
             prefix_input: sponge.input_buffer.clone(),
@@ -721,6 +724,7 @@ pub fn verify_zk_shard(builder: &mut Builder<C>, key: &ZkShardKey, v: &ZkShardVa
         n,
         key.beta_seed_dim,
         key.has_pv_buses,
+        key.gkr_grinding_bits,
         &mut ch,
     );
 
