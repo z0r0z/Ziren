@@ -76,8 +76,14 @@ pub fn zk_rec_program(
         &mut builder,
         statement,
     );
-    zkm_recursion_compiler::circuit::AsmCompiler::<InnerConfig>::default()
-        .compile(builder.into_operations())
+    let mut program = zkm_recursion_compiler::circuit::AsmCompiler::<InnerConfig>::default()
+        .compile(builder.into_operations());
+    // Commit under the root pin class, not the machine's default (2^27) heights:
+    // about 7x faster and a third of the memory, and the same shape whatever
+    // FIX_RECURSION_SHAPES says, so the step-4 key does not move with the env.
+    zkm_recursion_core::shape::RecursionShapeConfig::<KoalaBear, crate::CompressAir<KoalaBear>>::default()
+        .fix_shape_kind(&mut program, "zk-rec-root");
+    program
 }
 
 /// Step 4: prove the program verifying `zk` on the root (compress) machine.
@@ -96,7 +102,9 @@ pub fn zk_rec_step4<C: ZKMProverComponents>(
     Witnessable::<InnerConfig>::write(&values, &mut stream);
     runtime.witness_stream = stream.into();
     runtime.run().map_err(err)?;
+    let t = std::time::Instant::now();
     let (pk, vk) = prover.root_prover.setup(&program);
+    tracing::info!("zk-rec step 4 setup: {:.1?}", t.elapsed());
     let mut challenger = prover.root_prover.machine().config().challenger();
     let mut proof = prover
         .root_prover
@@ -147,7 +155,9 @@ pub fn zk_rec_step5<C: ZKMProverComponents, S: HashSuite>(
     runtime.witness_stream = stream.into();
     runtime.run().map_err(err)?;
     let shrink = compact_shrink_prover::<S>();
+    let t = std::time::Instant::now();
     let (pk, svk) = shrink.setup(&program);
+    tracing::info!("zk-rec step 5 setup: {:.1?}", t.elapsed());
     let mut challenger = shrink.machine().config().challenger();
     let mut proof =
         shrink.prove(&pk, vec![runtime.record], &mut challenger, opts.recursion_opts).map_err(err)?;
