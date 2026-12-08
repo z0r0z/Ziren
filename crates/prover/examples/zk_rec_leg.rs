@@ -55,6 +55,15 @@ fn main() -> anyhow::Result<()> {
         .verify_shrink_with::<Shrink>(&shrink, &vk, &trusted, &pv)
         .map_err(|e| anyhow::anyhow!("native verification of the final shrink: {e:?}"))?;
     eprintln!("== final shrink verified natively against the block's key and public values");
+    // Step 5 commits exactly the statement step 4 rebuilt: native's zk shrink statement.
+    let statement = prover.zk_shrink_statement_for_digest(&vk, &pv.hash());
+    let committed = &shrink.proof.public_values;
+    anyhow::ensure!(
+        committed.len() >= statement.len() && committed[..statement.len()] == statement[..]
+            && committed[statement.len()..].iter().all(|x| *x == Default::default()),
+        "the final shrink's public values are not native's zk shrink statement"
+    );
+    eprintln!("== final public values equal native zk_shrink_statement_for_digest");
     std::fs::write(out.join("shrink.bin"), bincode::serialize(&shrink)?)?;
     std::fs::write(out.join("application_vk.bin"), bincode::serialize(&vk)?)?;
     std::fs::write(out.join("public_values.bin"), bincode::serialize(&pv)?)?;
