@@ -34,7 +34,16 @@ pub fn gkr_grinding_bits() -> usize {
     if let Some(bits) = crate::zk_test_hooks::grinding_bits() {
         return bits;
     }
-    crate::params::env_usize("ZIREN_LOGUP_GRINDING_BITS", GKR_GRINDING_BITS)
+    // The environment can change it only in tests: a production verifier and the
+    // recursion circuit (whose key fixes `GKR_GRINDING_BITS`) can never disagree.
+    #[cfg(test)]
+    {
+        crate::params::env_usize("ZIREN_LOGUP_GRINDING_BITS", GKR_GRINDING_BITS)
+    }
+    #[cfg(not(test))]
+    {
+        GKR_GRINDING_BITS
+    }
 }
 
 /// Proof-of-work grinding difficulty (in bits) of the cross-shard global
