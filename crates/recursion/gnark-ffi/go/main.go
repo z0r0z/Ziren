@@ -368,23 +368,24 @@ func TestPoseidonKoalaBear2() *C.char {
 		koalabear.NewF("0"),
 	}
 
+	// zkm_primitives poseidon2_kat: the (8, 30) permutation of zero.
 	expectedOutput := [poseidon2.KOALABEAR_WIDTH]koalabear.Variable{
-		koalabear.NewF("1330215056"),
-		koalabear.NewF("1388930081"),
-		koalabear.NewF("1337212159"),
-		koalabear.NewF("2038180411"),
-		koalabear.NewF("1881671374"),
-		koalabear.NewF("164509734"),
-		koalabear.NewF("498654582"),
-		koalabear.NewF("1841854018"),
-		koalabear.NewF("82116708"),
-		koalabear.NewF("1571428065"),
-		koalabear.NewF("117003252"),
-		koalabear.NewF("1678395592"),
-		koalabear.NewF("2088326992"),
-		koalabear.NewF("1852522451"),
-		koalabear.NewF("1063576961"),
-		koalabear.NewF("1871812444"),
+		koalabear.NewF("1188758307"),
+		koalabear.NewF("1146673987"),
+		koalabear.NewF("1383177796"),
+		koalabear.NewF("2016101600"),
+		koalabear.NewF("553375387"),
+		koalabear.NewF("518294897"),
+		koalabear.NewF("602401861"),
+		koalabear.NewF("1274055561"),
+		koalabear.NewF("2071490890"),
+		koalabear.NewF("1611587856"),
+		koalabear.NewF("932475900"),
+		koalabear.NewF("1269362747"),
+		koalabear.NewF("795610799"),
+		koalabear.NewF("762773948"),
+		koalabear.NewF("294680648"),
+		koalabear.NewF("790706678"),
 	}
 
 	circuit := zkm.TestPoseidon2KoalaBearCircuit{Input: input, ExpectedOutput: expectedOutput}

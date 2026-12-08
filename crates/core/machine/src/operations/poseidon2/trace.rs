@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 
 use p3_field::PrimeField32;
-use zkm_primitives::RC_16_30_U32;
+use zkm_primitives::RC_16_38_U32;
 
 use super::{
     air::{external_linear_layer, external_linear_layer_mut, internal_linear_layer_mut},
@@ -82,7 +82,7 @@ pub fn populate_external_round<F: PrimeField32, const DEGREE: usize>(
         let round = if r < NUM_EXTERNAL_ROUNDS / 2 { r } else { r + NUM_INTERNAL_ROUNDS };
         let mut add_rc = *round_state;
         for i in 0..WIDTH {
-            add_rc[i] += F::from_u32(RC_16_30_U32[round][i]);
+            add_rc[i] += F::from_u32(RC_16_38_U32[round][i]);
         }
 
         let mut sbox_deg_3: [F; 16] = [F::ZERO; WIDTH];
@@ -110,7 +110,7 @@ pub fn populate_internal_rounds<F: PrimeField32>(
     let mut sbox_deg_3: [F; NUM_INTERNAL_ROUNDS] = [F::ZERO; NUM_INTERNAL_ROUNDS];
     for r in 0..NUM_INTERNAL_ROUNDS {
         let round = r + NUM_EXTERNAL_ROUNDS / 2;
-        let add_rc = state[0] + F::from_u32(RC_16_30_U32[round][0]);
+        let add_rc = state[0] + F::from_u32(RC_16_38_U32[round][0]);
 
         sbox_deg_3[r] = add_rc * add_rc * add_rc;
 
@@ -129,4 +129,36 @@ pub fn populate_internal_rounds<F: PrimeField32>(
     }
 
     ret_state
+}
+
+#[cfg(test)]
+mod kat {
+    use p3_field::{PrimeCharacteristicRing, PrimeField32};
+    use p3_koala_bear::KoalaBear;
+    use zkm_primitives::POSEIDON2_KAT_16;
+
+    use super::{populate_perm, populate_perm_deg3};
+    use crate::operations::poseidon2::{
+        permutation::{permutation_mut, Poseidon2Cols},
+        NUM_POSEIDON2_OPERATION_COLUMNS,
+    };
+
+    /// The trace the AIR constrains reaches the reference permutation's output
+    /// (Plonky3's Python reference, independent of the Rust hasher), with and
+    /// without the S-box columns, when it is not handed the output.
+    #[test]
+    fn trace_matches_reference_permutation() {
+        for (input, output) in POSEIDON2_KAT_16 {
+            let input = input.map(KoalaBear::from_u32);
+            let op = populate_perm_deg3(input, None);
+            let got = op.permutation.perm_output().map(|x| x.as_canonical_u32());
+            assert_eq!(got, output);
+
+            let mut row = vec![KoalaBear::ZERO; NUM_POSEIDON2_OPERATION_COLUMNS];
+            populate_perm::<KoalaBear, 9>(input, None, &mut row);
+            let got = permutation_mut::<KoalaBear, 9>(&mut row).perm_output().map(|x| x.as_canonical_u32());
+            assert_eq!(got, output);
+        }
+        eprintln!("Poseidon2Operation columns: {NUM_POSEIDON2_OPERATION_COLUMNS}");
+    }
 }

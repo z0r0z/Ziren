@@ -4,7 +4,7 @@ use std::{array, borrow::Borrow};
 
 use p3_air::{Air, BaseAir, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
-use zkm_primitives::RC_16_30_U32;
+use zkm_primitives::RC_16_38_U32;
 
 use crate::builder::ZKMRecursionAirBuilder;
 
@@ -102,7 +102,7 @@ impl<const DEGREE: usize> Poseidon2WideChip<DEGREE> {
 
         let round = if r < NUM_EXTERNAL_ROUNDS / 2 { r } else { r + NUM_INTERNAL_ROUNDS };
         let add_rc: [AB::Expr; WIDTH] =
-            array::from_fn(|i| local_state[i].clone() + AB::F::from_u32(RC_16_30_U32[round][i]));
+            array::from_fn(|i| local_state[i].clone() + AB::F::from_u32(RC_16_38_U32[round][i]));
 
         let mut state: [AB::Expr; WIDTH] =
             array::from_fn(|i| add_rc[i].clone() * add_rc[i].clone() * add_rc[i].clone());
@@ -136,7 +136,7 @@ impl<const DEGREE: usize> Poseidon2WideChip<DEGREE> {
         for r in 0..NUM_INTERNAL_ROUNDS {
             let round = r + NUM_EXTERNAL_ROUNDS / 2;
             let add_rc = if r == 0 { state[0].clone() } else { s0[r - 1].into() }
-                + AB::Expr::from_u32(RC_16_30_U32[round][0]);
+                + AB::Expr::from_u32(RC_16_38_U32[round][0]);
 
             state[0] = add_rc.clone() * add_rc.clone() * add_rc;
             internal_linear_layer(&mut state);

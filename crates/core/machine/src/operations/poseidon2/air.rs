@@ -3,7 +3,7 @@ use std::array;
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::KoalaBear;
 use zkm_pcs::air::MachineAirBuilder;
-use zkm_primitives::RC_16_30_U32;
+use zkm_primitives::RC_16_38_U32;
 
 use super::{permutation::Poseidon2Cols, NUM_EXTERNAL_ROUNDS, NUM_INTERNAL_ROUNDS, WIDTH};
 
@@ -85,7 +85,7 @@ where
 
     let round = if r < NUM_EXTERNAL_ROUNDS / 2 { r } else { r + NUM_INTERNAL_ROUNDS };
     let add_rc: [AB::Expr; WIDTH] =
-        array::from_fn(|i| local_state[i].clone() + AB::F::from_u32(RC_16_30_U32[round][i]));
+        array::from_fn(|i| local_state[i].clone() + AB::F::from_u32(RC_16_38_U32[round][i]));
 
     let mut sbox_deg_3: [AB::Expr; WIDTH] = core::array::from_fn(|_| AB::Expr::ZERO);
     for i in 0..WIDTH {
@@ -126,7 +126,7 @@ where
     for r in 0..NUM_INTERNAL_ROUNDS {
         let round = r + NUM_EXTERNAL_ROUNDS / 2;
         let add_rc = if r == 0 { state[0].clone() } else { s0[r - 1].into() }
-            + AB::Expr::from_u32(RC_16_30_U32[round][0]);
+            + AB::Expr::from_u32(RC_16_38_U32[round][0]);
 
         let mut sbox_deg_3 = add_rc.clone() * add_rc.clone() * add_rc.clone();
         if let Some(internal_sbox) = local_row.internal_rounds_sbox() {

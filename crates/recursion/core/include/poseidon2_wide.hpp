@@ -34,7 +34,7 @@ __ZKM_HOSTDEV__ __ZKM_INLINE__ void populate_external_round(
   size_t round = r < NUM_EXTERNAL_ROUNDS / 2 ? r : r + NUM_INTERNAL_ROUNDS;
   F add_rc[WIDTH];
   for (size_t i = 0; i < WIDTH; i++) {
-    add_rc[i] = round_state[i] + F(F::to_monty(RC_16_30_U32[round][i]));
+    add_rc[i] = round_state[i] + F(F::to_monty(RC_16_38_U32[round][i]));
   }
 
   F sbox_deg_3[WIDTH];
@@ -69,7 +69,7 @@ __ZKM_HOSTDEV__ __ZKM_INLINE__ void populate_internal_rounds(
   F sbox_deg_3[NUM_INTERNAL_ROUNDS];
   for (size_t r = 0; r < NUM_INTERNAL_ROUNDS; r++) {
     size_t round = r + NUM_EXTERNAL_ROUNDS / 2;
-    F add_rc = state[0] + F(F::to_monty(RC_16_30_U32[round][0]));
+    F add_rc = state[0] + F(F::to_monty(RC_16_38_U32[round][0]));
 
     sbox_deg_3[r] = add_rc * add_rc * add_rc;
     // F sbox_deg_7 = sbox_deg_3[r] * sbox_deg_3[r] * add_rc;
