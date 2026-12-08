@@ -5,9 +5,7 @@
 //!
 //!   zk_rec_leg <zk wrap dir> <out dir>
 //!
-//! The stage verifiers are PLACEHOLDERS until the whole-proof circuit lands:
-//! this run needs ZKM_ZK_REC_ALLOW_PLACEHOLDER=1, writes PLACEHOLDER into the
-//! out dir, and nothing it makes may be pinned.
+//! Step 4 is the whole zk shard verifier (`verify_zk_wrap_whole`).
 use std::path::Path;
 use std::time::Instant;
 
@@ -17,7 +15,6 @@ use zkm_primitives::io::ZKMPublicValues;
 use zkm_prover::shrink::zk_p2::decode_zk_p2_strict;
 use zkm_prover::shrink::zk_rec::{zk_rec_step4, zk_rec_step5};
 use zkm_prover::{components::DefaultProverComponents, ZKMProver, ZKMVerifyingKey};
-use zkm_recursion_circuit::machine::zk_rec::PlaceholderStages;
 
 type Shrink = CompactShrink<Keccak256Suite>;
 
@@ -35,7 +32,6 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(a.len() == 2, "zk_rec_leg <zk wrap dir> <out dir>");
     let (src, out) = (Path::new(&a[0]), Path::new(&a[1]));
     std::fs::create_dir_all(out)?;
-    let placeholder = true;
     let prover = ZKMProver::<DefaultProverComponents>::uninitialized_with(Some(true));
     let zk = decode_zk_p2_strict(&std::fs::read(src.join("zk_p2_wrap.bin"))?)
         .map_err(|e| anyhow::anyhow!("strict decode: {e}"))?;
@@ -44,9 +40,9 @@ fn main() -> anyhow::Result<()> {
     let opts = ZKMProverOpts::default();
 
     let t = Instant::now();
-    let step4 = zk_rec_step4(&prover, &zk, &PlaceholderStages, opts)?;
+    let step4 = zk_rec_step4(&prover, &zk, opts)?;
     let s4 = bincode::serialized_size(&step4)?;
-    eprintln!("== step 4 (PLACEHOLDER stages): {:.1?}, proof {s4} bytes, peak {}", t.elapsed(), peak());
+    eprintln!("== step 4 (whole zk verifier): {:.1?}, proof {s4} bytes, peak {}", t.elapsed(), peak());
     std::fs::write(out.join("step4.bin"), bincode::serialize(&step4)?)?;
 
     let t = Instant::now();
@@ -62,8 +58,5 @@ fn main() -> anyhow::Result<()> {
     std::fs::write(out.join("shrink.bin"), bincode::serialize(&shrink)?)?;
     std::fs::write(out.join("application_vk.bin"), bincode::serialize(&vk)?)?;
     std::fs::write(out.join("public_values.bin"), bincode::serialize(&pv)?)?;
-    if placeholder {
-        std::fs::write(out.join("PLACEHOLDER"), "step-4 stages verify nothing: never pin these keys\n")?;
-    }
     Ok(())
 }

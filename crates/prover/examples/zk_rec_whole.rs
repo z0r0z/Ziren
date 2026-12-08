@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("key: {e}"))?;
     let mut builder = Builder::<InnerConfig>::default();
     let vars = key.template.read(&mut builder);
-    let out = verify_zk_wrap_whole::<HP>(&mut builder, &key, &vars);
+    let out = verify_zk_wrap_whole::<HP>(&mut builder, &key, &vars, prover.recursion_vk_root);
     // The outer verifier's statement check: the committed statement is the one for this key and digest.
     assert_eq!(vars.public_values.len(), statement.len(), "statement length");
     for (v, s) in vars.public_values.iter().zip(&statement) {
