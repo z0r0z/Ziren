@@ -48,6 +48,9 @@ pub fn zk_rec_key(
     .map_err(err)?;
     let zk_prover = super::zk_p2::zk_p2_prover();
     let machine = zk_prover.machine();
+    if machine.has_public_value_buses() {
+        return Err(err("the zk wrap machine has public-value buses"));
+    }
     let key = ZkShardKey::new(
         &zk.vk,
         values.clone(),
@@ -124,6 +127,10 @@ pub fn zk_rec_step5<C: ZKMProverComponents, S: HashSuite>(
         vk_merkle_data: ZKMMerkleProofWitnessValues::dummy(1, crate::VK_MERKLE_TREE_HEIGHT),
     };
     let machine = prover.root_prover.machine();
+    let shrink_machine = compact_shrink_prover::<S>();
+    if machine.has_public_value_buses() || shrink_machine.machine().has_public_value_buses() {
+        return Err(err("the step-4 or shrink machine has public-value buses"));
+    }
     let program = std::sync::Arc::new(build_wrap_program_fixed_vk(
         machine,
         &input,
