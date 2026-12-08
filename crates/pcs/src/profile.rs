@@ -81,6 +81,10 @@ pub fn transcript_profile() -> alloc::vec::Vec<ProfileEntry> {
     alloc::vec![
         // Parameters.
         ("field.challenge_degree", crate::air::EXTENSION_DEGREE as u64),
+        // The hash every Merkle commitment and the challenger use (the digest
+        // is taken with it too, so a change moves it twice over).
+        ("poseidon2.rounds_f", zkm_primitives::POSEIDON2_ROUNDS_F as u64),
+        ("poseidon2.rounds_p", zkm_primitives::POSEIDON2_ROUNDS_P as u64),
         ("jagged.log_stacking_height", DEFAULT_LOG_STACKING_HEIGHT as u64),
         ("whir.batch_grinding_bits", crate::whir::jagged::whir_batch_grinding_bits() as u64),
         ("logup_gkr.grinding_bits", crate::logup_gkr::gkr_grinding_bits() as u64),
@@ -328,7 +332,7 @@ mod tests {
     fn profile_digest_is_pinned() {
         assert_eq!(
             transcript_profile_digest_hex(),
-            "43b859fc7a41af3177b0fac817f4c04c71d89ea03baf69293f3839cf5367718d",
+            "710e46b209b25db62d509a54178f561d0a8cf4f45e42926013bf93656ad45638",
             "the transcript profile changed -- see this test's documentation",
         );
     }
