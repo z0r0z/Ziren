@@ -24,7 +24,7 @@ use zkm_recursion_compiler::ir::{Builder, Ext, Felt, SymbolicExt};
 
 use crate::challenger::FieldChallengerVariable;
 use crate::logup_gkr::{
-    evaluate_mle_ext, gkr_grinding_bits, observe_ext_element, observe_ext_slice,
+    evaluate_mle_ext, observe_ext_element, observe_ext_slice,
     observe_length_prefixed_ext_slice, partial_lagrange_symbolic,
 };
 use crate::logup_proof::LogupGkrProof;
@@ -105,6 +105,7 @@ pub fn verify_logup_gkr_zk<C, SC, A, FC>(
     max_log_row_count: usize,
     beta_seed_dim: usize,
     machine_has_pv_buses: bool,
+    grinding_bits: usize,
     challenger: &mut FC,
 ) -> Vec<ZkCellClaimVariable<C>>
 where
@@ -130,7 +131,12 @@ where
     assert_eq!(constrained_heights.len(), chips.len(), "one constrained height per chip");
     assert_eq!(proof.logup_evaluations.chip_openings.len(), chips.len(), "one LogUp opening per chip");
 
-    challenger.gkr_check_witness(builder, gkr_grinding_bits(), proof.witness);
+    // The key's grinding bits; at zero bits the witness must be zero (as native and the WHIR circuit).
+    if grinding_bits == 0 {
+        builder.assert_felt_eq(proof.witness, C::F::ZERO);
+    } else {
+        challenger.gkr_check_witness(builder, grinding_bits, proof.witness);
+    }
     let alpha = challenger.sample_ext(builder);
     let beta_seed: Vec<Ext<C::F, C::EF>> = (0..beta_seed_dim).map(|_| challenger.sample_ext(builder)).collect();
     let beta_sym: Vec<Sym<C>> = beta_seed.iter().map(|b| (*b).into()).collect();

@@ -26,12 +26,15 @@
 /// so it carries the whole distance to the per-component target: 16 bits put
 /// the term at 100, which is the minimum-component convention, and 22 put it at
 /// 106, which is what a union above 100 needs.
+/// The protocol's LogUp-GKR grinding bits: a verifier key's constant.
+pub const GKR_GRINDING_BITS: usize = 22;
+
 pub fn gkr_grinding_bits() -> usize {
     #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
     if let Some(bits) = crate::zk_test_hooks::grinding_bits() {
         return bits;
     }
-    crate::params::env_usize("ZIREN_LOGUP_GRINDING_BITS", 22)
+    crate::params::env_usize("ZIREN_LOGUP_GRINDING_BITS", GKR_GRINDING_BITS)
 }
 
 /// Proof-of-work grinding difficulty (in bits) of the cross-shard global

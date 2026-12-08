@@ -181,6 +181,7 @@ fn run(gkr: &[u8], vec: &Vectors, check: bool) -> Result<Arc<zkm_recursion_core:
             vec.max_log_row_count,
             beta_seed_dim,
             false,
+            zkm_pcs::logup_gkr::gkr_grinding_bits(),
             &mut challenger,
         );
         assert!(challenger.exts.is_empty(), "the circuit samples fewer challenges than native");
