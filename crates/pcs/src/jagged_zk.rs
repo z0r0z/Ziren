@@ -260,7 +260,74 @@ pub enum ZkJaggedRejection {
 /// The verifier of [`prove_jagged_rounds_zk`], the zk sibling of
 /// [`crate::jagged_pcs::jagged::verify_jagged_inner_generic`] (the commitment
 /// was observed by the shard prologue).
+/// Every input of one hiding WHIR opening, the transcript included, as `verify_jagged_inner_zk` hands them to
+/// [`crate::whir::zk::verify_zk_whir_rounds`]: the recursion circuit's tests replay a real proof's opening from it.
+#[derive(Clone)]
+pub struct ZkWhirCapture<Challenger, MT: p3_commit::Mmcs<JaggedVal>> {
+    pub mmcs: MT,
+    pub config: crate::whir::config::WhirConfig,
+    pub log_stacking_height: u32,
+    pub commitments: Vec<<MT as p3_commit::Mmcs<JaggedVal>>::Commitment>,
+    pub areas: Vec<usize>,
+    pub point: Vec<InnerChallenge>,
+    pub proof: crate::whir::stacked::StackedWhirProof<InnerVal, InnerChallenge, MT>,
+    pub shard_claims: Vec<ZkCellClaim<InnerChallenge>>,
+    pub jagged: crate::whir::zk::ZkJaggedInput,
+    pub challenger: Challenger,
+}
+
+std::thread_local! {
+    static ZK_WHIR_CAPTURE: core::cell::RefCell<Option<Option<alloc::boxed::Box<dyn core::any::Any>>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Arm the capture of the next hiding WHIR opening verified on this thread.
+pub fn zk_whir_capture_arm() {
+    ZK_WHIR_CAPTURE.with(|c| *c.borrow_mut() = Some(None));
+}
+
+/// The captured opening, if one was armed and reached (a [`ZkWhirCapture`]).
+pub fn zk_whir_capture_take() -> Option<alloc::boxed::Box<dyn core::any::Any>> {
+    ZK_WHIR_CAPTURE.with(|c| c.borrow_mut().take().flatten())
+}
+
 #[allow(clippy::too_many_arguments)]
+/// Stage dumps for the EVM verifier's differential tests: `ZK_STAGES=<dir>` writes one JSON file per stage
+/// (extension elements as five canonical base coordinates). Off unless the variable is set.
+pub fn zk_stage_dump(name: &str, body: alloc::string::String) {
+    if let Some(dir) = std::env::var_os("ZK_STAGES") {
+        let _ = std::fs::write(std::path::Path::new(&dir).join(alloc::format!("{name}.json")), body);
+    }
+}
+
+/// The transcript log's stage marker (`ZK_TLOG`).
+pub fn zk_stage_mark(name: &str) {
+    if std::env::var_os("ZK_TLOG").is_some() {
+        eprintln!("TLOG S {name}");
+    }
+}
+
+/// An extension element as JSON: its five canonical base coordinates.
+pub fn zk_ef_json(e: &InnerChallenge) -> alloc::string::String {
+    use p3_field::{BasedVectorSpace, PrimeField32};
+    let c: &[InnerVal] = e.as_basis_coefficients_slice();
+    alloc::format!("[{}]", c.iter().map(|x| alloc::format!("{}", x.as_canonical_u32())).collect::<Vec<_>>().join(","))
+}
+
+/// A vector of extension elements as JSON.
+pub fn zk_efs_json(v: &[InnerChallenge]) -> alloc::string::String {
+    alloc::format!("[{}]", v.iter().map(zk_ef_json).collect::<Vec<_>>().join(","))
+}
+
+/// Cell claims as JSON: `{"value": ef, "weights": [[offset, ef], ...]}`.
+pub fn zk_claims_json(claims: &[ZkCellClaim<InnerChallenge>]) -> alloc::string::String {
+    alloc::format!("[{}]", claims.iter().map(|c| alloc::format!(
+        "{{\"value\":{},\"weights\":[{}]}}",
+        zk_ef_json(&c.value),
+        c.weights.iter().map(|(o, w)| alloc::format!("[{o},{}]", zk_ef_json(w))).collect::<Vec<_>>().join(",")
+    )).collect::<Vec<_>>().join(","))
+}
+
 pub fn verify_jagged_inner_zk<Challenger, MT>(
     chip_infos: &[JaggedChipInfo],
     r_row_per_chip: &[Vec<InnerChallenge>],
@@ -275,7 +342,7 @@ pub fn verify_jagged_inner_zk<Challenger, MT>(
     layout: &ZkCellLayout,
 ) -> Result<(), ZkJaggedRejection>
 where
-    MT: p3_commit::Mmcs<JaggedVal, Commitment: Clone> + Clone,
+    MT: p3_commit::Mmcs<JaggedVal, Commitment: Clone> + Clone + 'static,
     Challenger: p3_challenger::FieldChallenger<JaggedVal>
         + p3_challenger::GrindingChallenger<Witness = JaggedVal>
         + Clone
@@ -301,6 +368,18 @@ where
     };
     let num_cols = packing.offsets.len().saturating_sub(1);
     let num_col_vars = num_cols.next_power_of_two().trailing_zeros() as usize;
+    zk_stage_mark("reduction");
+    zk_stage_dump("opening_in", alloc::format!(
+        "{{\"z_row\":{},\"r_row_per_chip\":[{}],\"chip_infos\":\"{}\",\"opened_main\":[{}],\"shard_claims\":{},\"layout\":\"{}\",\"offsets\":{:?},\"total_values\":{}}}",
+        zk_efs_json(z_row),
+        r_row_per_chip.iter().map(|r| zk_efs_json(r)).collect::<Vec<_>>().join(","),
+        alloc::format!("{chip_infos:?}").replace('"', "'"),
+        opened_main.iter().map(|r| zk_efs_json(r)).collect::<Vec<_>>().join(","),
+        zk_claims_json(shard_claims),
+        alloc::format!("{layout:?}").replace('"', "'"),
+        bundle.packing.offsets,
+        bundle.packing.total_values,
+    ));
     let z_col: Vec<InnerChallenge> =
         (0..num_col_vars).map(|_| challenger.sample_algebra_element()).collect();
     crate::jagged_pcs::jagged::cross_bind_openings(&bundle.y_per_chip, opened_main, &z_col)
@@ -327,6 +406,11 @@ where
         challenger,
     )
     .ok_or_else(|| invalid("the masked jagged reduction"))?;
+    zk_stage_dump("reduction_out", alloc::format!(
+        "{{\"z_col\":{},\"rho\":{},\"z_star\":{},\"w_at_z\":{},\"final_claim\":{}}}",
+        zk_efs_json(&z_col), zk_ef_json(&rho), zk_efs_json(&z_star), zk_ef_json(&w_at_z), zk_ef_json(&final_claim)
+    ));
+    zk_stage_mark("jagged_eval");
     let z_star_rev: Vec<InnerChallenge> = z_star.iter().rev().copied().collect();
     crate::jagged_eval_sumcheck::verify_jagged_evaluation_full(
         &bundle.jagged_eval,
@@ -350,7 +434,31 @@ where
     commitments.push(bundle.commit.original_commitment.clone());
     let mut areas: Vec<usize> = preceding_rounds.iter().map(|(_, a)| *a).collect();
     areas.push(bundle.commit.area);
-    crate::whir::zk::verify_zk_whir_rounds::<Challenger, MT>(
+    zk_stage_mark("whir");
+    zk_stage_dump("whir_in", alloc::format!(
+        "{{\"z_star\":{},\"areas\":{:?},\"rho\":{},\"w_at_z\":{},\"final_claim\":{},\"jagged_offset\":{},\"blind_offset\":{}}}",
+        zk_efs_json(&z_star), areas, zk_ef_json(&rho), zk_ef_json(&w_at_z), zk_ef_json(&final_claim), layout.jagged, layout.end
+    ));
+    ZK_WHIR_CAPTURE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(slot) = c.as_mut() {
+            if slot.is_none() {
+                *slot = Some(alloc::boxed::Box::new(ZkWhirCapture::<Challenger, MT> {
+                    mmcs: mmcs.clone(),
+                    config: config.clone(),
+                    log_stacking_height: bundle.commit.log_stacking_height,
+                    commitments: commitments.clone(),
+                    areas: areas.clone(),
+                    point: z_star.clone(),
+                    proof: bundle.whir_proof.clone(),
+                    shard_claims: shard_claims.to_vec(),
+                    jagged: ZkJaggedInput { rho, w_at_z, jagged_offset: layout.jagged, blind_offset: layout.end, final_claim },
+                    challenger: challenger.clone(),
+                }));
+            }
+        }
+    });
+    let whir_result = crate::whir::zk::verify_zk_whir_rounds::<Challenger, MT>(
         mmcs,
         config,
         bundle.commit.log_stacking_height,
@@ -367,7 +475,9 @@ where
             final_claim,
         },
         challenger,
-    )
+    );
+    zk_stage_mark("end");
+    whir_result
     .map_err(|e| match e {
         crate::whir::error::WhirVerifierError::DegenerateChallenge(why) => {
             ZkJaggedRejection::DegenerateChallenge(why)

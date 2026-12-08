@@ -187,6 +187,7 @@ where
         super::zk::num_interaction_variables(chips),
     );
 
+    if std::env::var_os("ZK_TLOG").is_some() { eprintln!("TLOG S gkr"); }
     let mut claims: Vec<ZkCellClaim<Challenge<SC>>> =
         super::row_gkr::zk::verify_logup_gkr_zk_host::<SC, A>(
             &proof.logup_gkr_proof,
@@ -200,6 +201,7 @@ where
             &constrained,
             &layout,
         )?;
+    if std::env::var_os("ZK_TLOG").is_some() { eprintln!("TLOG S zerocheck"); }
     claims.push(super::zk_zerocheck::verify_zerocheck_zk_host::<SC, A>(
         chips,
         &proof.zerocheck_proof,
@@ -212,6 +214,7 @@ where
         &layout,
     )?);
 
+    if std::env::var_os("ZK_TLOG").is_some() { eprintln!("TLOG S opening"); }
     verify_zk_opening::<SC, A>(
         vk,
         chips,

@@ -103,18 +103,21 @@ where
     }
 
     fn is_first_row(&self) -> Self::Expr {
-        use p3_field::PrimeCharacteristicRing;
-        SymbolicExt::<C::F, C::EF>::ZERO
+        // The jagged shard verifier has no row selectors: a chip that used one would be
+        // checked against zero here, a silent hole, so refuse it when the program is built.
+        panic!("the recursion constraint folder has no `is_first_row`: no shard chip may use it")
     }
 
     fn is_last_row(&self) -> Self::Expr {
-        use p3_field::PrimeCharacteristicRing;
-        SymbolicExt::<C::F, C::EF>::ZERO
+        // The jagged shard verifier has no row selectors: a chip that used one would be
+        // checked against zero here, a silent hole, so refuse it when the program is built.
+        panic!("the recursion constraint folder has no `is_last_row`: no shard chip may use it")
     }
 
     fn is_transition(&self) -> Self::Expr {
-        use p3_field::PrimeCharacteristicRing;
-        SymbolicExt::<C::F, C::EF>::ZERO
+        // The jagged shard verifier has no row selectors: a chip that used one would be
+        // checked against zero here, a silent hole, so refuse it when the program is built.
+        panic!("the recursion constraint folder has no `is_transition`: no shard chip may use it")
     }
 
     fn assert_zero<I: Into<Self::Expr>>(&mut self, x: I) {

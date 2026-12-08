@@ -291,3 +291,107 @@ impl GrindingChallenger for ReplayChallenger {
 }
 
 impl FieldChallenger<Val> for ReplayChallenger {}
+
+/// The Poseidon2 rings' commitments (eight-felt roots), ignored by the fixed
+/// and replayed transcripts as every other observation is.
+macro_rules! ignore_p2_observations {
+    ($t:ty) => {
+        impl<const N: usize> CanObserve<[Val; N]> for $t {
+            fn observe(&mut self, _values: [Val; N]) {}
+        }
+        impl<const N: usize> CanObserve<p3_symmetric::Hash<Val, Val, N>> for $t {
+            fn observe(&mut self, _value: p3_symmetric::Hash<Val, Val, N>) {}
+        }
+        impl<const N: usize> CanObserve<&p3_symmetric::MerkleCap<Val, [Val; N]>> for $t {
+            fn observe(&mut self, _cap: &p3_symmetric::MerkleCap<Val, [Val; N]>) {}
+        }
+        impl<const N: usize> CanObserve<p3_symmetric::MerkleCap<Val, [Val; N]>> for $t {
+            fn observe(&mut self, _cap: p3_symmetric::MerkleCap<Val, [Val; N]>) {}
+        }
+    };
+}
+ignore_p2_observations!(FixedChallenger);
+ignore_p2_observations!(ReplayChallenger);
+
+/// The zk Poseidon2 ring's real transcript ([`crate::zk_p2::ZkPoseidon2Challenger`])
+/// that also records every challenge it draws, as [`RecordingChallenger`]
+/// does for a suite's.  Test-only.
+#[derive(Clone, Debug, Default)]
+pub struct RecordingP2Challenger {
+    inner: crate::zk_p2::ZkPoseidon2Challenger,
+}
+
+impl RecordingP2Challenger {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { inner: crate::zk_p2::ZkPoseidon2Challenger::new() }
+    }
+}
+
+impl CanObserve<Val> for RecordingP2Challenger {
+    fn observe(&mut self, value: Val) {
+        self.inner.observe(value);
+    }
+}
+
+impl<const N: usize> CanObserve<[Val; N]> for RecordingP2Challenger {
+    fn observe(&mut self, values: [Val; N]) {
+        self.inner.observe(values);
+    }
+}
+
+impl<const N: usize> CanObserve<p3_symmetric::Hash<Val, Val, N>> for RecordingP2Challenger {
+    fn observe(&mut self, value: p3_symmetric::Hash<Val, Val, N>) {
+        self.inner.observe(value);
+    }
+}
+
+impl<const N: usize> CanObserve<&p3_symmetric::MerkleCap<Val, [Val; N]>> for RecordingP2Challenger {
+    fn observe(&mut self, cap: &p3_symmetric::MerkleCap<Val, [Val; N]>) {
+        self.inner.observe(cap);
+    }
+}
+
+impl<const N: usize> CanObserve<p3_symmetric::MerkleCap<Val, [Val; N]>> for RecordingP2Challenger {
+    fn observe(&mut self, cap: p3_symmetric::MerkleCap<Val, [Val; N]>) {
+        self.inner.observe(cap);
+    }
+}
+
+impl CanSample<Val> for RecordingP2Challenger {
+    fn sample(&mut self) -> Val {
+        let v: Val = self.inner.sample();
+        lock(&TAPE).push(Draw::Val(v));
+        v
+    }
+}
+
+impl CanSample<Challenge> for RecordingP2Challenger {
+    fn sample(&mut self) -> Challenge {
+        let v: Challenge = self.inner.sample();
+        lock(&TAPE).push(Draw::Ext(v));
+        v
+    }
+}
+
+impl CanSampleBits<usize> for RecordingP2Challenger {
+    fn sample_bits(&mut self, bits: usize) -> usize {
+        let v = self.inner.sample_bits(bits);
+        lock(&TAPE).push(Draw::Bits(bits, v));
+        v
+    }
+}
+
+impl GrindingChallenger for RecordingP2Challenger {
+    type Witness = Val;
+
+    fn grind(&mut self, bits: usize) -> Val {
+        self.inner.grind(bits)
+    }
+
+    fn check_witness(&mut self, bits: usize, witness: Val) -> bool {
+        self.inner.check_witness(bits, witness)
+    }
+}
+
+impl FieldChallenger<Val> for RecordingP2Challenger {}

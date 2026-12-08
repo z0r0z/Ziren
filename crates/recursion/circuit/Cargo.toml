@@ -45,6 +45,8 @@ hashbrown = { workspace = true, features = ["serde", "inline-more"] }
 rayon = "1.10.0"
 
 [dev-dependencies]
+bincode = "1.3.3"
+serde_json = { workspace = true }
 zkm-recursion-gnark-ffi = { workspace = true }
 zkm-core-executor = { workspace = true }
 zkm-pcs = { workspace = true, features = ["test-harness"] }
@@ -63,3 +65,4 @@ test-artifacts = { workspace = true }
 default = ["native-gnark"]
 native-gnark = ["zkm-recursion-gnark-ffi/native"]
 debug = ["zkm-core-machine/debug", "zkm-pcs/test-harness-debug"]
+zk = ["zkm-pcs/zk"]

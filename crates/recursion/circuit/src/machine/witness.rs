@@ -120,6 +120,7 @@ where
                 )
             })
             .collect();
+        // Audit note: allocated and never read by any verifier (not in `VerifyingKeyVariable::hash`, not in the lifted key).
         let prep_name_width_hash_inputs: Vec<[Felt<C::F>; 2]> = self
             .chip_information
             .iter()

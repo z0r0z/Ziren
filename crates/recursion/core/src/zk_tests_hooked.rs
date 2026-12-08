@@ -22,15 +22,13 @@ use zkm_pcs::air::MachineAir;
 use zkm_pcs::multilinear::PaddedMle;
 use zkm_pcs::shard_level::shard_proof::JaggedShardProof;
 use zkm_pcs::shrink::fixed::{start_replay, take_recording, replay_progress, ReplayChallenger};
-use zkm_pcs::shrink::{ZkCompactShrinkRecording, ZkCompactShrinkReplay};
 use zkm_pcs::whir::mle::Mle;
 use zkm_pcs::zk_test_hooks::{self as hooks, Hooks, RandomRows};
 use zkm_pcs::Traces;
 
 use super::*;
 
-type RecSC = ZkCompactShrinkRecording<Keccak256Suite>;
-type RepSC = ZkCompactShrinkReplay<Keccak256Suite>;
+use super::super::ring::{RecSC, RepSC};
 type Shard = JaggedShardProof<F, EF>;
 
 /// The hooks stay installed until this drops (also on a panic).

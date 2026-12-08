@@ -235,6 +235,34 @@ where
     program
 }
 
+/// The step-5 program: the plain compact Keccak shrink's wrap over the step-4
+/// proof, whose key digest is fixed here (see
+/// [`super::wrap::verify_wrap_jagged_fixed_vk`]).
+pub fn build_wrap_program_fixed_vk<A>(
+    machine: &StarkMachine<KoalaBearPoseidon2Compress, A>,
+    input: &ZKMWrapWitnessValues<KoalaBearPoseidon2Compress>,
+    max_log_row_count: usize,
+    output_digest: crate::machine::compress::PublicValuesOutputDigest,
+    fixed_vk_digest: [KoalaBear; zkm_recursion_core::DIGEST_SIZE],
+) -> RecursionProgram<KoalaBear>
+where
+    A: MachineAir<KoalaBear>
+        + for<'b> p3_air::Air<crate::constraint_folder::ShardConstraintFolder<'b, InnerConfig>>,
+{
+    let mut builder = Builder::<InnerConfig>::new(RecursionProgramType::Shrink);
+    let input_var = input.read(&mut builder);
+    super::wrap::verify_wrap_jagged_fixed_vk::<InnerConfig, KoalaBearPoseidon2Compress, A>(
+        &mut builder,
+        input_var,
+        machine,
+        max_log_row_count,
+        output_digest,
+        fixed_vk_digest,
+    );
+    let mut compiler = AsmCompiler::<InnerConfig>::default();
+    compiler.compile(builder.into_operations())
+}
+
 /// Top-level dispatch enum for the recursion stages.  Select a stage
 /// and the dispatch function builds the corresponding program.
 #[derive(Debug, Clone, PartialEq, Eq)]

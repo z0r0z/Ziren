@@ -1614,17 +1614,20 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
     cfg
 }
 
+/// The hiding-WHIR tests, once per zk ring's Merkle tree and transcript.
 #[cfg(test)]
-mod tests {
+macro_rules! zk_whir_tests {
+    ($name:ident, $mmcs:ty, $ch:ty, $make:expr) => {
+#[allow(unused_imports)]
+mod $name {
     use super::*;
-    use crate::shrink::{compact_mmcs, CompactChallenger, CompactMmcs, Keccak256Suite};
     use crate::whir::jagged::whir_config_for_fold_schedule;
     use crate::whir::stripes::interleave_multilinears_with_fixed_rate;
     use crate::zk_mask::LibraMask;
     use p3_dft::Radix2DitParallel;
 
-    type Mmcs = CompactMmcs<Keccak256Suite>;
-    type Ch = CompactChallenger<Keccak256Suite>;
+    type Mmcs = $mmcs;
+    type Ch = $ch;
     const LSH: usize = 11;
     const JAGGED_AT: usize = 0;
     const BLINDS_AT: usize = 320;
@@ -1666,7 +1669,7 @@ mod tests {
             Vec::new(),
             stripes << LSH,
             LSH as u32,
-            compact_mmcs::<Keccak256Suite>(),
+            $make(),
             Arc::new(Radix2DitParallel::default()),
             config(),
             main,
@@ -1734,7 +1737,7 @@ mod tests {
             &shard_claims(inst),
             jagged(inst),
             &mut Ch::new(),
-            compact_mmcs::<Keccak256Suite>(),
+            $make(),
             Arc::new(Radix2DitParallel::<F>::default()),
             Arc::new(Radix2DitParallel::<EF>::default()),
             config(),
@@ -1748,7 +1751,7 @@ mod tests {
         jagged: ZkJaggedInput,
     ) -> Result<(), WhirVerifierError> {
         verify_zk_whir_rounds::<Ch, Mmcs>(
-            compact_mmcs::<Keccak256Suite>(),
+            $make(),
             config(),
             LSH as u32,
             &[inst.prep.stacked_data.commitment.clone(), inst.main.stacked_data.commitment.clone()],
@@ -1875,3 +1878,21 @@ mod tests {
         assert!(verify(&a, &pb).is_err(), "a proof binds its own commitment");
     }
 }
+    };
+}
+
+#[cfg(test)]
+zk_whir_tests!(
+    tests,
+    crate::shrink::CompactMmcs<crate::shrink::Keccak256Suite>,
+    crate::shrink::CompactChallenger<crate::shrink::Keccak256Suite>,
+    crate::shrink::compact_mmcs::<crate::shrink::Keccak256Suite>
+);
+
+#[cfg(test)]
+zk_whir_tests!(
+    tests_p2,
+    crate::jagged_pcs::JaggedMmcs,
+    crate::zk_p2::ZkPoseidon2Challenger,
+    crate::jagged_pcs::jagged_mmcs
+);

@@ -54,6 +54,8 @@ pub mod zk_budget;
 pub mod zk_mask;
 #[cfg(feature = "zk")]
 pub mod zk_rng;
+#[cfg(feature = "zk")]
+pub mod zk_p2;
 #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
 pub mod zk_test_hooks;
 
@@ -87,6 +89,8 @@ pub use record::*;
 pub use shrink::{Blake3Suite, CompactShrink, HashSuite, Keccak256Suite, Sha256Suite};
 #[cfg(feature = "zk")]
 pub use shrink::ZkCompactShrink;
+#[cfg(feature = "zk")]
+pub use zk_p2::{zk_p2_key_digest, ZkP2VerifierData, ZkPoseidon2, ZkPoseidon2Challenger};
 pub use traces::Traces;
 pub use types::*;
 pub use verifier::*;

@@ -8,6 +8,10 @@
 //! with `ZKM_ZK_TEST_HOOKS=1` set; run in release mode on one thread:
 //! `ZKM_ZK_TEST_HOOKS=1 cargo test --release -p zkm-recursion-core
 //! --features zk-test-hooks --lib -- zk_tests --test-threads 1`.
+//!
+//! The suite runs once per zk ring: `zk_tests_keccak` (the compact Keccak
+//! ring) and `zk_tests_p2` (the Poseidon2-KoalaBear ring), each of which
+//! names its ring types in its `ring` module and includes this file.
 
 use std::iter::once;
 use std::sync::Arc;
@@ -16,10 +20,9 @@ use p3_field::{BasedVectorSpace, PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::{KoalaBear, Poseidon2InternalLayerKoalaBear};
 use zkm_pcs::koala_bear_poseidon2::KoalaBearPoseidon2;
 use zkm_pcs::shard_level::shard_proof::EvaluationProof;
-use zkm_pcs::shrink::{CompactMmcs, Keccak256Suite};
-use zkm_pcs::{
-    CpuProver, MachineProof, MachineProver, StarkGenericConfig, ZKMCoreOpts, ZkCompactShrink,
-};
+use zkm_pcs::{CpuProver, MachineProof, MachineProver, StarkGenericConfig, ZKMCoreOpts};
+
+use super::ring::{flip_root, RingMmcs, SC};
 
 use crate::machine::RecursionAir;
 use crate::runtime::{instruction as instr, BaseAluOpcode, RecursionProgram, Runtime};
@@ -28,8 +31,7 @@ use crate::{Block, ExecutionRecord, MemAccessKind};
 type F = KoalaBear;
 type EF = <KoalaBearPoseidon2 as StarkGenericConfig>::Challenge;
 type A = RecursionAir<F, 3>;
-type SC = ZkCompactShrink<Keccak256Suite>;
-type Bundle = zkm_pcs::jagged_pcs::jagged::JaggedPcsProofGeneric<CompactMmcs<Keccak256Suite>>;
+type Bundle = zkm_pcs::jagged_pcs::jagged::JaggedPcsProofGeneric<RingMmcs>;
 
 /// Fibonacci to `n`, then `a + b` of two hinted values checked against 12:
 /// every witness pair summing to 12 proves the same (empty) statement.
@@ -269,7 +271,7 @@ fn zk_shard_rejects_every_mutation() {
     cases.push(("disclosed vector", with_bundle(&proof, |b| b.whir_proof.whir_proof.final_poly[0] += one)));
     cases.push(("folded commitment", with_bundle(&proof, |b| {
         let mut roots = b.whir_proof.whir_proof.round_commitments[0].roots().to_vec();
-        roots[0][0] ^= 1;
+        flip_root(&mut roots[0]);
         b.whir_proof.whir_proof.round_commitments[0] = p3_symmetric::MerkleCap::new(roots);
     })));
     cases.push(("fold pow", with_bundle(&proof, |b| b.whir_proof.whir_proof.folding_pow[0].0 += F::ONE)));
@@ -413,11 +415,10 @@ fn zk_linear_leakage_two_witnesses() {
     use zkm_pcs::shard_level::zk::{
         append_random_rows, base_rank, random_row_matrix, skip_row_weight, zk_random_rows,
     };
-    use zkm_pcs::shrink::{fixed::set_fixed_seed, ZkCompactShrinkFixed};
+    use super::ring::FixedSC;
+    use zkm_pcs::shrink::fixed::set_fixed_seed;
     use zkm_pcs::whir::mle::Mle;
-    type FixedSC = ZkCompactShrinkFixed<Keccak256Suite>;
-    type FixedBundle =
-        zkm_pcs::jagged_pcs::jagged::JaggedPcsProofGeneric<CompactMmcs<Keccak256Suite>>;
+    type FixedBundle = Bundle;
     const CHALLENGE_SEED: u64 = 0x51de;
     const PROVER_SEED: u64 = 0xfeed;
     let dim = <EF as BasedVectorSpace<F>>::DIMENSION;
