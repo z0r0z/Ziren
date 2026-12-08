@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use zkm_core_executor::ZKMReduceProof;
-use zkm_pcs::{StarkProver, ZkP2VerifierData, ZkPoseidon2};
+use zkm_pcs::{MachineProver, ZkP2VerifierData, ZkPoseidon2};
 use zkm_primitives::io::ZKMPublicValues;
 use zkm_prover::{
     components::DefaultProverComponents,
@@ -96,12 +96,12 @@ fn main() -> anyhow::Result<()> {
     let program =
         Arc::new(zkm_recursion_compiler::circuit::AsmCompiler::<InnerConfig>::default().compile(ops));
     println!(
-        "KEY {} chips {} heights {:?} areas {:?} program {} instrs, built in {:.1}s",
+        "KEY {} chips {} heights {:?} areas {:?} memory {}, built in {:.1}s",
         hex::encode(trusted.id()),
         key.chip_idx.len(),
         key.heights,
         key.round_areas,
-        program.instructions.len(),
+        program.total_memory,
         t.elapsed().as_secs_f64()
     );
 
