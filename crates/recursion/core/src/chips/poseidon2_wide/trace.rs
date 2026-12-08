@@ -16,7 +16,7 @@ use zkm_core_machine::utils::next_multiple_of_32_rows;
 
 use zkm_pcs::air::MachineAir;
 #[cfg(not(feature = "sys"))]
-use zkm_primitives::RC_16_30_U32;
+use zkm_primitives::RC_16_38_U32;
 
 #[cfg(not(feature = "sys"))]
 use crate::chips::mem::MemoryAccessColsChips;
@@ -309,7 +309,7 @@ impl<const DEGREE: usize> Poseidon2WideChip<DEGREE> {
             let round = if r < NUM_EXTERNAL_ROUNDS / 2 { r } else { r + NUM_INTERNAL_ROUNDS };
             let mut add_rc = *round_state;
             for i in 0..WIDTH {
-                add_rc[i] += F::from_u32(RC_16_30_U32[round][i]);
+                add_rc[i] += F::from_u32(RC_16_38_U32[round][i]);
             }
 
             let mut sbox_deg_3: [F; 16] = [F::ZERO; WIDTH];
@@ -332,7 +332,7 @@ impl<const DEGREE: usize> Poseidon2WideChip<DEGREE> {
         let mut state: [F; WIDTH] = *internal_rounds_state;
         for r in 0..NUM_INTERNAL_ROUNDS {
             let round = r + NUM_EXTERNAL_ROUNDS / 2;
-            let add_rc = state[0] + F::from_u32(RC_16_30_U32[round][0]);
+            let add_rc = state[0] + F::from_u32(RC_16_38_U32[round][0]);
 
             state[0] = add_rc * add_rc * add_rc;
 

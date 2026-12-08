@@ -183,7 +183,7 @@ fn main() -> anyhow::Result<()> {
                 .chain(std::iter::once(pv.exit_code)).chain(pv.vk_root.iter().copied()).collect::<Vec<_>>()},
         "gkr_grinding_bits":zkm_pcs::logup_gkr::gkr_grinding_bits(),
         "whir_config":zkm_pcs::whir::jagged::whir_config_for_profile(zkm_pcs::whir::jagged::WhirProfile::ZkPoseidon2, 21),
-        "poseidon_constants":zkm_primitives::RC_16_30.iter().map(|r|canonical(r)).collect::<Vec<_>>(),
+        "poseidon_constants":zkm_primitives::RC_16_38.iter().map(|r|canonical(r)).collect::<Vec<_>>(),
     });
     std::fs::write(&a[3], serde_json::to_vec(&metadata)?)?;
     eprintln!("exported {} chips", chip_refs.len());
