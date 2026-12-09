@@ -1626,9 +1626,9 @@ pub fn bits_per_query_johnson_at(log_inv_rate: f64, m: usize) -> f64 {
 /// error `3L/|F|` plus BCHKS25 Theorem 4.2's proximity gap for two functions
 /// over a code of `2^log_len` points.
 pub fn fold_soundness_bits_at(log_inv_rate: f64, log_len: usize, m: usize) -> f64 {
-    let rho = 2f64.powf(-log_inv_rate);
-    let sqrt_rho = rho.sqrt();
     let n = 2f64.powi(log_len as i32);
+    let rho = super::jagged::reduced_rate(2f64.powf(-log_inv_rate), n);
+    let sqrt_rho = rho.sqrt();
     let mp = m as f64 + 0.5;
     let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
     let gap =
@@ -2303,7 +2303,9 @@ mod structure_tests {
         // Johnson m = 1 at the last oracle's rate: well above the 112 raw floor
         // (the m = 3 schedule scored 107.62 here).  Maximum-degree convention.
         assert!(raw >= 112.0, "the final mix is {raw} raw bits");
-        assert!((raw - 116.390452).abs() < 1e-3, "max-degree final mix, got {raw}");
+        // 116.390452 at the code's rate, 116.352818 at BCHKS25's reduced rate k/n (the
+        // last oracle has only 54 coefficients, so the off-by-one costs 0.04 bit).
+        assert!((raw - 116.352818).abs() < 1e-3, "max-degree final mix, got {raw}");
         let pow = final_mix_pow_bits(&cfg);
         assert_eq!(pow, ZK_FINAL_MIX_POW_BITS);
         assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");

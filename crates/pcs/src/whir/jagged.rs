@@ -117,13 +117,16 @@ pub fn whir_config_for_fold_schedule(lsh: usize, folds: &[usize], final_log: usi
 /// grinding the solver returns:
 ///
 /// ```text
-///   rho = 2^-1 : 256 · 0.415037 + 22 = 128.25   (unique decoding)
-///   rho = 2^-4 :  60 · 1.777608 + 22 = 128.66   (Johnson, m = 3)
-///   rho = 2^-7 :  33 · 3.277608 + 22 = 130.16   (final queries)
+///   rho = 2^-1 : 270 · 0.415037 + 22 = 134.06   (unique decoding)
+///   rho = 2^-4 :  64 · 1.777608 + 22 = 135.77   (Johnson, m = 3)
+///   rho = 2^-7 :  35 · 3.277608 + 22 = 136.72   (final queries)
 /// ```
 ///
-/// Each count is the least integer reaching the target, so one query fewer in
-/// any round falls below it.  The counts are solved rather than listed, so
+/// Each count is the least integer reaching both the target with the grind
+/// credited and the zero-credit floor ([`zero_credit_floor_bits`], 112 raw
+/// bits) with none, so one query fewer in any round falls below one of them.
+/// (An earlier version of this table listed 256, 60 and 33, the counts of the
+/// target alone; the `soundcalc_params` census prints what the code solves.)  The counts are solved rather than listed, so
 /// lowering the grinding through the environment raises them instead of
 /// weakening the round.  Folds are `[3, 6, 6, …]`; OOD samples 2 per committed
 /// round; the first round's folds need no grind, the later ones at most 11
@@ -509,6 +512,20 @@ fn min_queries_johnson_for_target(log_inv_rate: usize, pow: usize, m: usize, tar
     ((target - pow as f64) / bits).ceil() as usize
 }
 
+/// The `rho` BCHKS25 reads: `k / n` for polynomials of degree at most `k`, so
+/// one coefficient fewer than the code's dimension `rho * n` (its Theorem 1.5:
+/// "`rho = k/n` is not the rate of the code, but off-by-`1/n` from it").  Every
+/// term of the bound grows as `rho` falls, so the true rate would understate
+/// the error.  A code of one coefficient has no such `rho`; it keeps its rate.
+pub fn reduced_rate(rate: f64, n: f64) -> f64 {
+    let reduced = rate - 1.0 / n;
+    if reduced > 0.0 {
+        reduced
+    } else {
+        rate
+    }
+}
+
 /// Bits of soundness of one folding step without grinding: the step folds a
 /// codeword of rate `2^-log_inv_rate` into one of dimension `2^log_dim`, under
 /// the Johnson bound at multiplicity `m` (unique decoding at `m = 0`).
@@ -525,9 +542,9 @@ fn min_queries_johnson_for_target(log_inv_rate: usize, pow: usize, m: usize, tar
 /// the multiplicity, which is what sets the multiplicity of a schedule whose
 /// grinding is expensive.
 pub fn fold_soundness_bits(log_inv_rate: usize, log_dim: usize, m: usize) -> f64 {
-    let rho = 2f64.powi(-(log_inv_rate as i32));
+    let n = 2f64.powi(log_dim as i32) * 2f64.powi(log_inv_rate as i32);
+    let rho = reduced_rate(2f64.powi(-(log_inv_rate as i32)), n);
     let sqrt_rho = rho.sqrt();
-    let n = 2f64.powi(log_dim as i32) / rho;
     let (list, prox_gap) = if m == 0 {
         (1.0, (1.0 - rho) / 2.0 * n + 1.0)
     } else {
@@ -540,6 +557,41 @@ pub fn fold_soundness_bits(log_inv_rate: usize, log_dim: usize, m: usize) -> f64
     let log_field = crate::air::EXTENSION_DEGREE as f64
         * (<JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
     log_field - (3.0 * list + prox_gap).log2()
+}
+
+/// Bits of the two WHIR round terms the query count does not carry, for one
+/// committed oracle (WHIR, eprint 2024/1586, Theorem 5.2):
+///
+/// * `eps_out <= C(l, 2) * (2^m / |F|)^s` for `s` out-of-domain samples of an
+///   oracle of dimension `2^m` and list `l` (Lemma 4.25: two distinct words of
+///   the list agree on a random point of the power curve with probability
+///   `2^m / |F|`, a univariate polynomial of that degree);
+/// * `eps_shift <= l * (t + 1) / |F|` for the `t` queries of the round (the
+///   `(1 - delta)^t` part is the query term the schedule solves).
+///
+/// `l = (m + 1/2) / sqrt(rho)` is the list at the Johnson radius (the
+/// Guruswami-Sudan degree of BCHKS25 Lemma 3.1); `m = 0` is unique decoding,
+/// list 1, where both terms vanish for `eps_out` and leave `(t + 1)/|F|`.
+/// Returns `(out, shift)` as bits, `f64::INFINITY` for a term that is zero.
+pub fn round_side_bits(
+    log_inv_rate: usize,
+    log_dim: usize,
+    m: usize,
+    queries: usize,
+    ood_samples: usize,
+) -> (f64, f64) {
+    let log_field = crate::air::EXTENSION_DEGREE as f64
+        * (<JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
+    let rho = 2f64.powi(-(log_inv_rate as i32));
+    let list = if m == 0 { 1.0 } else { (m as f64 + 0.5) / rho.sqrt() };
+    let pairs = list * (list - 1.0) / 2.0;
+    let out = if pairs == 0.0 {
+        f64::INFINITY
+    } else {
+        ood_samples as f64 * (log_field - log_dim as f64) - pairs.log2()
+    };
+    let shift = log_field - (list * (queries as f64 + 1.0)).log2();
+    (out, shift)
 }
 
 /// The grinding a folding step needs to reach [`per_component_target_bits`]:
@@ -1285,5 +1337,101 @@ mod tests {
             vec![vec![10, 9], vec![15, 14, 13, 12], vec![19, 18, 17, 16], vec![22, 21, 20, 19],]
         );
         assert_eq!(cfg.batch_pow_bits, 24);
+    }
+
+    /// BCHKS25 reads `rho = k/n` with `k` the degree, one coefficient below the
+    /// code's dimension.  The reduced rate never exceeds the rate, so the bound
+    /// it feeds never falls below the one at the rate, and for any code the
+    /// schedules open (dimension at least 2^7) the difference is far below a
+    /// bit, so no grind or query count of the shipped schedules moves.
+    #[test]
+    fn reduced_rate_is_below_the_rate_and_costs_far_less_than_a_bit() {
+        let rate = 2f64.powi(-4);
+        let n = 2f64.powi(7 + 4);
+        assert_eq!(super::reduced_rate(rate, n), rate - 1.0 / n);
+        assert_eq!(super::reduced_rate(1.0 / 8.0, 8.0), 1.0 / 8.0, "a one-coefficient code keeps its rate");
+        for (log_inv_rate, m) in [(1usize, 0usize), (4, 3), (7, 3), (10, 3)] {
+            for log_dim in 7..=21usize {
+                let n = 2f64.powi((log_dim + log_inv_rate) as i32);
+                let at_rate = {
+                    let rho = 2f64.powi(-(log_inv_rate as i32));
+                    let sqrt_rho = rho.sqrt();
+                    let (list, gap) = if m == 0 {
+                        (1.0, (1.0 - rho) / 2.0 * n + 1.0)
+                    } else {
+                        let mp = m as f64 + 0.5;
+                        let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
+                        (
+                            mp / sqrt_rho,
+                            (2.0 * mp.powi(5) + 3.0 * mp * gamma * rho) * n
+                                / (3.0 * rho * sqrt_rho)
+                                + mp / sqrt_rho,
+                        )
+                    };
+                    let log_field = crate::air::EXTENSION_DEGREE as f64
+                        * (<super::JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
+                    log_field - (3.0 * list + gap).log2()
+                };
+                let charged = fold_soundness_bits(log_inv_rate, log_dim, m);
+                assert!(charged <= at_rate, "{log_inv_rate} {log_dim} {m}");
+                assert!(at_rate - charged < 0.02, "{log_inv_rate} {log_dim} {m}: {}", at_rate - charged);
+            }
+        }
+    }
+
+    /// Unique decoding, BCHKS25 Corollary 1.4 (lossless, Theorem 1.3 with
+    /// `eps* < 1/n`): for `delta = 1 - k/n` and `gamma` in
+    /// `[delta/3, delta/2 - 3/(delta n)]` a bad set larger than `gamma n + 1`
+    /// is needed, and the pair is then within `gamma`.  `gamma = delta/2` is
+    /// outside that range, so the proximity a unique-decoding schedule may claim
+    /// is `gamma* = delta/2 - 3/(delta n)`, not the `(1 - rho)/2` that
+    /// [`bits_per_query`] counts.  The error is still charged at `gamma n + 1`
+    /// with `gamma = (1 - rho_reduced)/2`, which is above the one at `gamma*`.
+    /// This test bounds what the smaller radius costs a query, at the core
+    /// schedule's first oracle (stripes of at least `2^lsh` points at rate 1/2),
+    /// against the 0.25 bit by which the pinned 256 queries clear the target.
+    #[test]
+    fn unique_decoding_radius_loss_is_inside_the_core_margin() {
+        let rate = 0.5f64;
+        for log_n in [21usize, 22, 24] {
+            let n = 2f64.powi(log_n as i32);
+            let delta = 1.0 - super::reduced_rate(rate, n);
+            let gamma_star = delta / 2.0 - 3.0 / (delta * n);
+            assert!(gamma_star >= delta / 3.0 && delta >= 3.0 * 2f64.sqrt() / n.sqrt());
+            let proven = -(1.0 - gamma_star).log2();
+            let counted = bits_per_query(1);
+            assert!(proven < counted, "the counted radius is above the proven one");
+            let loss = 256.0 * (counted - proven);
+            assert!(loss < 0.01, "2^{log_n}: 256 queries lose {loss} bits");
+            let err_at_star = (gamma_star * n + 1.0) / n; // times n/|F|
+            let err_charged = ((1.0 - super::reduced_rate(rate, n)) / 2.0 * n + 1.0) / n;
+            assert!(err_at_star <= err_charged);
+        }
+    }
+
+    /// WHIR's out-of-domain and shift terms (Theorem 5.2) for every committed
+    /// oracle of the core schedule, which the query solver does not read: far
+    /// above the target, so they move no minimum and the union over the rounds
+    /// adds under a bit.
+    #[test]
+    fn whir_out_of_domain_and_shift_terms_are_far_above_the_target() {
+        let lsh = 21usize;
+        let cfg = core_whir_config(lsh);
+        let m = super::later_round_johnson_m();
+        let mut log_dim = lsh;
+        let mut total = 0.0f64;
+        for (i, r) in cfg.round_parameters.iter().enumerate() {
+            log_dim -= r.folding_factor;
+            // The first oracle is the stripes (unique decoding, no OOD); the
+            // later ones are Johnson-counted and sampled.
+            let (out, shift) = if i == 0 {
+                super::round_side_bits(cfg.starting_log_inv_rate, log_dim, 0, r.num_queries, 0)
+            } else {
+                super::round_side_bits(r.log_inv_rate, log_dim, m, r.num_queries, r.ood_samples)
+            };
+            assert!(out >= 140.0 && shift >= 140.0, "round {i}: out {out} shift {shift}");
+            total += (-out).exp2() + (-shift).exp2();
+        }
+        assert!(total.log2() < -140.0, "the union of the side terms is {total}");
     }
 }
