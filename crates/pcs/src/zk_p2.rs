@@ -415,6 +415,18 @@ impl ZkP2VerifierData {
 /// and the chip shapes.
 #[must_use]
 pub fn zk_p2_key_digest(vk: &crate::StarkVerifyingKey<ZkPoseidon2>) -> [u8; 32] {
+    let lsh = crate::jagged_pcs::DEFAULT_LOG_STACKING_HEIGHT as usize;
+    zk_p2_key_digest_for(vk, &<ZkPoseidon2 as WhirRing>::whir_config(lsh))
+}
+
+/// [`zk_p2_key_digest`] over an explicit resolved schedule (the digest
+/// serializes it whole, so the final-mix grind, the query counts and the OOD
+/// samples are all in the identity).
+#[must_use]
+pub(crate) fn zk_p2_key_digest_for(
+    vk: &crate::StarkVerifyingKey<ZkPoseidon2>,
+    whir_config: &crate::whir::config::WhirConfig,
+) -> [u8; 32] {
     use crate::shrink::HashSuite;
     fn integer(bytes: &mut alloc::vec::Vec<u8>, value: usize) {
         bytes.extend(u64::try_from(value).expect("key integer fits u64").to_le_bytes());
@@ -438,8 +450,7 @@ pub fn zk_p2_key_digest(vk: &crate::StarkVerifyingKey<ZkPoseidon2>) -> [u8; 32] 
     integer(&mut bytes, crate::logup_gkr::gkr_grinding_bits());
     integer(&mut bytes, crate::shard_level::zk::zk_random_rows::<Val, Challenge>());
     integer(&mut bytes, crate::zk_mask::ZK_MASK_CELLS);
-    let config = bincode::serialize(&<ZkPoseidon2 as WhirRing>::whir_config(lsh))
-        .expect("WHIR parameters serialize");
+    let config = bincode::serialize(whir_config).expect("WHIR parameters serialize");
     integer(&mut bytes, config.len());
     bytes.extend(config);
     integer(&mut bytes, vk.commit.roots().len());
@@ -521,5 +532,38 @@ mod tests {
         root.commit = MerkleCap::new(alloc::vec![[Val::from_u32(8); 8]]);
         assert_ne!(approved.id(), &zk_p2_key_digest(&root));
         assert_eq!(approved.id(), &zk_p2_key_digest(approved.vk()));
+    }
+
+    /// The key identity follows the resolved schedule: the final-mix grind
+    /// (capped `final_pow_bits`), a query count (what the pad-row rule moves)
+    /// and the OOD samples each change the digest.
+    #[test]
+    fn key_digest_follows_the_schedule() {
+        let key = crate::StarkVerifyingKey::<ZkPoseidon2> {
+            commit: MerkleCap::new(alloc::vec![[Val::from_u32(7); 8]]),
+            pc_start: Val::ONE,
+            chip_information: alloc::vec![],
+            chip_ordering: Default::default(),
+        };
+        let lsh = crate::jagged_pcs::DEFAULT_LOG_STACKING_HEIGHT as usize;
+        let base = <ZkPoseidon2 as WhirRing>::whir_config(lsh);
+        let id = zk_p2_key_digest_for(&key, &base);
+        assert_eq!(id, zk_p2_key_digest(&key));
+        assert!(base.final_pow_bits > 20, "the shipped grind is above the cap's reach");
+        let mut c = base.clone();
+        c.final_pow_bits = 20;
+        assert_ne!(id, zk_p2_key_digest_for(&key, &c), "final-mix grind bits");
+        let mut c = base.clone();
+        c.final_queries += 1;
+        assert_ne!(id, zk_p2_key_digest_for(&key, &c), "final queries");
+        let mut c = base.clone();
+        c.round_parameters[1].num_queries += 1;
+        assert_ne!(id, zk_p2_key_digest_for(&key, &c), "a query count");
+        let mut c = base.clone();
+        c.round_parameters[0].ood_samples += 1;
+        assert_ne!(id, zk_p2_key_digest_for(&key, &c), "OOD samples");
+        let mut c = base;
+        c.round_parameters[2].pow_bits[0] -= 1;
+        assert_ne!(id, zk_p2_key_digest_for(&key, &c), "folding grind");
     }
 }
