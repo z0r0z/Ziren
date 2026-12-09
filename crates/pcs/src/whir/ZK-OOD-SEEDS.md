@@ -93,9 +93,11 @@ These figures are worked out by hand from `zk_stages` and `zk_compact_whir_confi
 | stage | rows `w` | queries `t` | seeds `T` | main_len | aux / aux_len | carried | pad | log 1/ρ | list bound `log2 ℓ` | OOD on it |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 (`G`) | 16 | 37 | 38 | 2^21 | 1034 / 16544 | 0 | - | 5.99 | 4.80 | none |
-| 1 | 16 | 25 | 26 | 2^17 | 70 / 1120 | 1072 | 16 | 8.98 | 6.30 | round 0, 2 samples |
-| 2 | 16 | 18 | 19 | 2^13 | 9 / 144 | 96 | 16 | 11.92 | 7.77 | round 1, 2 samples |
-| 3 (last, + `g`) | 16 | 16 | 17 | 2^9 | 4 / **64** | 28 | 4 | 13.27 | 8.44 | round 2, 2 samples |
+| 1 | 16 | 25 | 26 | 2^17 | 70 / 1120 | 1072 | 6 | 8.98 | 6.30 | round 0, 2 samples |
+| 2 | 16 | 18 | 19 | 2^13 | 9 / 144 | 96 | 12 | 11.92 | 7.77 | round 1, 2 samples |
+| 3 (last, + `g`) | 16 | 16 | 17 | 2^9 | 4 / **64** | 28 | 15 | 13.27 | 8.44 | round 2, 2 samples |
+
+The pad column is recomputed from the current `zk_stages` (pad = `aux·w − 2·w − carried`: 6, 12, 15 at stages 1-3 for `zk_compact_whir_config(21)`); the other columns are the earlier hand-worked figures and were not re-derived (the shipped schedule has since changed seeds and the F1 extra row).
 
 The list bound is `ℓ ≤ (m + ½)/√ρ`.
 This is the `list` term of `fold_soundness_bits_at` (line 1494), at the rate the query accounting uses (`bits_per_query_johnson_at`, 1479-1481).
@@ -319,7 +321,7 @@ What the verifier learns about stage `s+1`'s message:
 4. the fold, carried onward and hidden in the later stages, and at the end by `g`.
 
 - **The OOD answers are uniform.**
-  The pad `P` (`|P| ≥ o`; 4 at stage 3, 16 before it, and the budget's `samples <= pad` check) is fresh and uniform.
+  The pad `P` (`|P| ≥ o`; 15 at stage 3, 12 at stage 2, 6 at stage 1, and the budget's `samples <= pad` check) is fresh and uniform.
   Each answer is `⟨eq(pt_aux_j)|_P, P⟩ + (terms not involving P)`.
   The `o × |P|` matrix of pad weights has rank `o` except with probability about `o·aux_vars/|EF|`.
   Away from that event, the answers are uniform and independent of everything else.

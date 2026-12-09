@@ -21,7 +21,7 @@
 //!   keeps `(K − DIM)·log2 p` bits once the folded seeds are known.
 //!
 //! [`ZkErrors`] turns the counts into the soundness error the masks add, in
-//! units of `1/|EF|`, and the simulation error of the compiled proof.  The
+//! units of `1/|EF|`, and the leaf-guessing component of the simulation error.  The
 //! census (`crates/prover/scripts/soundcalc_params.rs`) prints both and the
 //! query phases at the zk rates, and fails hard when a budget does not hold.
 
@@ -376,9 +376,16 @@ pub struct ZkErrors {
     pub soundness_bits: usize,
     /// Cell claims the opening batches.
     pub cell_claims: usize,
-    /// `−log2` of the simulation error of the compiled proof at
-    /// `2^LOG_RO_QUERIES` random-oracle queries.
-    pub simulation_bits: usize,
+    /// The leaf-guessing component of the simulation error, in bits:
+    /// min leaf entropy − `LOG_RO_QUERIES` − `⌈log2 leaves⌉`, i.e. what
+    /// an adversary with `2^LOG_RO_QUERIES` random-oracle queries gains by
+    /// guessing an unopened leaf.  It is ONE component, not the simulation
+    /// error of the compiled proof.  The full zero-knowledge statement also
+    /// needs the local rank term (`76/|EF|`, see
+    /// `crates/pcs/src/whir/ZK-OOD-SEEDS.md`), PRG/commitment hiding, the
+    /// Fiat-Shamir term and the quantum-compilation terms, none of which this
+    /// field includes; no combined total is computed here.
+    pub leaf_guess_bits: usize,
 }
 
 impl ZkErrors {
@@ -407,7 +414,7 @@ impl ZkErrors {
             soundness_units: units,
             soundness_bits: EF_BITS - ceil_log2(units),
             cell_claims,
-            simulation_bits: budget
+            leaf_guess_bits: budget
                 .leaf_bits()
                 .saturating_sub(LOG_RO_QUERIES + ceil_log2(budget.leaves())),
         }
@@ -422,8 +429,8 @@ impl fmt::Display for ZkErrors {
         writeln!(f, "mask_soundness_bits = {}", self.soundness_bits)?;
         writeln!(
             f,
-            "simulation_bits = {}   # at 2^{LOG_RO_QUERIES} random-oracle queries",
-            self.simulation_bits
+            "leaf_guess_bits = {}   # leaf-guessing component only, at 2^{LOG_RO_QUERIES} random-oracle queries",
+            self.leaf_guess_bits
         )
     }
 }
@@ -446,7 +453,7 @@ mod tests {
             assert_eq!(budget.violations(), Vec::<String>::new(), "{budget}");
             let errors = ZkErrors::new(&budget, &layout, i);
             assert!(errors.soundness_bits >= 140, "{errors}");
-            assert!(errors.simulation_bits >= 128, "{errors}");
+            assert!(errors.leaf_guess_bits >= 128, "{errors}");
         }
     }
 

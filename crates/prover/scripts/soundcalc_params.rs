@@ -246,8 +246,8 @@ fn main() {
 /// masks add ([`zkm_pcs::zk_budget::ZkErrors`]), for the largest shard the
 /// verifier admits (every chip at the full row cube).  Panics, so the census
 /// exits non-zero, when a budget does not hold, a query or folding phase or
-/// the mask error falls below the per-component target, or the simulation
-/// error is above `2^-128`.
+/// the mask error falls below the per-component target, or the
+/// leaf-guessing component of the simulation error is above `2^-128`.
 #[cfg(feature = "zk")]
 fn zk_compact_shrink_census() {
     use zkm_pcs::zk_budget::{ZkBudget, ZkErrors};
@@ -300,9 +300,9 @@ fn zk_compact_shrink_census() {
         params.component_target_bits
     );
     assert!(
-        errors.simulation_bits >= 128,
-        "zk compact shrink: the simulation error is 2^-{} > 2^-128",
-        errors.simulation_bits
+        errors.leaf_guess_bits >= 128,
+        "zk compact shrink: the leaf-guessing component of the simulation error is 2^-{} > 2^-128 (only that component is gated; the full ZK statement has more terms)",
+        errors.leaf_guess_bits
     );
     assert!(
         layout.blinds(main_stripes + prep_stripes).is_some(),
