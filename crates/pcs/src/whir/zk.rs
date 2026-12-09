@@ -2007,20 +2007,23 @@ mod $name {
         proof
     }
 
-    /// ZK-OOD-SEEDS.md / the hiding review: each randomness family of the
-    /// opening (row seeds, stage masks, OOD pads, the base case's mask row)
-    /// is wired into the transcript and hides on its own.
+    /// Randomization and wiring only (CODE-REVIEW CR-1; this test does NOT
+    /// show hiding): each randomness family of the opening (row seeds, stage
+    /// masks, OOD pads, the base case's mask row) is consumed by the
+    /// transcript.
     ///
     /// * zeroing a family changes the proof under the same prover randomness
     ///   (it is consumed, not dead);
-    /// * with every family off the proof is a function of the witness alone:
-    ///   two randomness streams give one proof, and a second witness gives
-    ///   another, so a two-witness distinguisher succeeds;
-    /// * with exactly one family on, the OOD answers and the disclosed final
-    ///   vector are no longer a function of the witness: the distinguisher
-    ///   fails, so that family alone hides them.
+    /// * with every family off the proof is a function of the witness alone;
+    /// * with exactly one family on, the projection `(OOD answers, final
+    ///   vector)` changes with the prover randomness.
+    ///
+    /// The last item is compatible with a transcript `(w, r)` that reveals `w`
+    /// exactly, and it looks at a projection of the proof only.  Privacy is
+    /// checked by `the_disclosed_view_hides_witness_differences` (a rank test
+    /// of the disclosed linear view at fixed challenges).
     #[test]
-    fn each_randomness_family_hides_on_its_own() {
+    fn each_randomness_family_is_wired_into_the_transcript() {
         use crate::zk_test_hooks::{WHIR_ALL, WHIR_MASK_ROW, WHIR_PADS, WHIR_SEEDS, WHIR_STAGE_MASKS};
         let _serial = crate::zk_test_hooks::serial();
         let key = |p: &StackedWhirProof<F, EF, Mmcs>| {
@@ -2044,12 +2047,12 @@ mod $name {
             assert!(key(&without) != key(&honest), "{name}: zeroing it changes nothing");
             // The family alone hides.
             let (x1, x2) = (open_under(7, 1, WHIR_ALL & !fam), open_under(7, 2, WHIR_ALL & !fam));
-            assert!(key(&x1) != key(&x2), "{name}: with only this family on the proof is a function of the witness");
+            assert!(key(&x1) != key(&x2), "{name}: with only this family on the projection does not change with the randomness");
             assert!(key(&x1) != key(&a1), "{name}");
         }
         // The OOD answers in particular: the pad alone masks them.
         let (p1, p2) = (open_under(7, 1, WHIR_ALL & !WHIR_PADS), open_under(7, 2, WHIR_ALL & !WHIR_PADS));
-        assert!(p1.whir_proof.round_ood_answers != p2.whir_proof.round_ood_answers, "pad masks the OOD answers");
+        assert!(p1.whir_proof.round_ood_answers != p2.whir_proof.round_ood_answers, "the pad randomizes the OOD answers");
         assert!(a1.whir_proof.round_ood_answers == a2.whir_proof.round_ood_answers);
     }
 }
@@ -2206,3 +2209,6 @@ mod structure_tests {
         assert!(raw.floor() + (pow - 1) as f64 <= params.component_target_bits, "one bit fewer fails");
     }
 }
+
+#[cfg(test)]
+mod privacy_tests;
