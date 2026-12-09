@@ -133,7 +133,7 @@ pub fn whir_config_for_fold_schedule(lsh: usize, folds: &[usize], final_log: usi
 /// costs a factor in the adversary's oracle queries, which no schedule here
 /// buys back.
 pub fn core_whir_config(lsh: usize) -> WhirConfig {
-    core_schedule(lsh, start_log_inv_rate())
+    core_schedule(lsh, start_log_inv_rate(), Some(zero_credit_floor_bits()))
 }
 
 /// The starting rate the shrink proof keeps, `2^-2`.
@@ -145,16 +145,46 @@ pub const SHRINK_START_LOG_INV_RATE: usize = 2;
 /// behind it; keeping shrink at `2^-2` leaves both unchanged while the stages
 /// below the root move to [`start_log_inv_rate`].
 pub fn shrink_whir_config(lsh: usize) -> WhirConfig {
-    core_schedule(lsh, SHRINK_START_LOG_INV_RATE)
+    // No zero-credit floor here: the wrap circuit is pinned to this geometry.
+    core_schedule(lsh, SHRINK_START_LOG_INV_RATE, None)
 }
 
-fn core_schedule(lsh: usize, start: usize) -> WhirConfig {
-    let mut config = core_whir_config_without_batch_grind(lsh, start);
+fn core_schedule(lsh: usize, start: usize, raw_floor: Option<f64>) -> WhirConfig {
+    let mut config = core_whir_config_without_batch_grind(lsh, start, raw_floor);
     config.batch_pow_bits = whir_batch_grinding_bits();
     config
 }
 
 const DEFAULT_PER_COMPONENT_TARGET_BITS: f64 = 128.0;
+
+/// Default of [`zero_credit_floor_bits`]: `T = 2b + 16` at `b = 48`.
+pub const DEFAULT_ZERO_CREDIT_FLOOR_BITS: f64 = 112.0;
+
+/// The least number of raw bits every query phase of the core and compress
+/// schedules is worth with NO grinding credit, 112 by default
+/// (`ZIREN_ZERO_CREDIT_FLOOR_BITS`).  Query counts are the larger of the count
+/// the credited target needs (target less grind) and the count the floor needs
+/// with the grind set to zero, so the grind stays as extra margin and an
+/// override of the target or the grind can only raise a count.
+pub fn zero_credit_floor_bits() -> f64 {
+    crate::params::env_f64("ZIREN_ZERO_CREDIT_FLOOR_BITS", DEFAULT_ZERO_CREDIT_FLOOR_BITS)
+}
+
+/// The query count of one phase: the credited minimum, raised to the least
+/// count worth `raw_floor` bits with no grind.
+fn queries_with_floor(
+    log_inv_rate: usize,
+    pow: usize,
+    m: usize,
+    target: f64,
+    raw_floor: Option<f64>,
+) -> usize {
+    let credited = min_queries_johnson_for_target(log_inv_rate, pow, m, target);
+    match raw_floor {
+        Some(floor) => credited.max(min_queries_johnson_for_target(log_inv_rate, 0, m, floor)),
+        None => credited,
+    }
+}
 
 /// Bits each transcript component is solved for, 128 by default.
 ///
@@ -235,7 +265,11 @@ pub fn later_round_johnson_m() -> usize {
 /// `q · bits_per_query(rate) + pow` bits, so listing `q` while `pow` and the
 /// target are overridable would let an override weaken a round silently.  At
 /// the defaults this yields `[256, 60]` and 33 final queries.
-fn core_whir_config_without_batch_grind(lsh: usize, start: usize) -> WhirConfig {
+fn core_whir_config_without_batch_grind(
+    lsh: usize,
+    start: usize,
+    raw_floor: Option<f64>,
+) -> WhirConfig {
     const ROUND0_FF: usize = 3;
     let mut rem =
         lsh.checked_sub(ROUND0_FF).expect("stacking height must exceed the round-0 folding factor");
@@ -255,17 +289,20 @@ fn core_whir_config_without_batch_grind(lsh: usize, start: usize) -> WhirConfig 
     for (r, rp) in config.round_parameters.iter_mut().enumerate() {
         let rate = queried_log_inv_rate(start, r);
         let m = core_round_johnson_m(r);
-        rp.num_queries = min_queries_johnson(rate, pow, m);
+        rp.num_queries =
+            queries_with_floor(rate, pow, m, per_component_target_bits(), raw_floor);
         rp.queries_pow_bits = pow;
         rp.ood_samples = 2;
         rp.pow_bits =
             (1..=rp.folding_factor).map(|s| fold_grinding_bits(rate, log_dim - s, m)).collect();
         log_dim -= rp.folding_factor;
     }
-    config.final_queries = min_queries_johnson(
+    config.final_queries = queries_with_floor(
         queried_log_inv_rate(start, num_rounds - 1),
         pow,
         core_round_johnson_m(num_rounds - 1),
+        per_component_target_bits(),
+        raw_floor,
     );
     config.final_pow_bits = pow;
     config
@@ -419,8 +456,14 @@ pub fn compress_later_folding() -> usize {
 /// the costliest fold grinds 27 bits where `m = 6` grinds 31, for two more
 /// first-round queries.  Zero selects unique decoding.
 pub fn compress_johnson_m() -> usize {
-    crate::params::env_usize("ZIREN_COMPRESS_JOHNSON_M", 3)
+    crate::params::env_usize("ZIREN_COMPRESS_JOHNSON_M", 1)
 }
+
+/// The rates the compress schedule's query phases open, `2^-[5, 9, 10, 12]`:
+/// the first is the field's limit at stacking height 21 ([`compress_log_inv_rate`]);
+/// the later ones are the lowest that keep every folding step and query phase
+/// at the zero-credit floor with the fewest total queries (135).
+pub static COMPRESS_LOG_INV_RATES: [usize; 4] = [5, 9, 10, 12];
 
 /// Query-phase grinding of the compress schedule, in bits.
 pub fn compress_query_grinding_bits() -> usize {
@@ -536,6 +579,34 @@ pub struct SizeTunedParams {
     pub fold_pow: Option<usize>,
     /// Grinding on the stripe batching, in bits.
     pub batch_pow: usize,
+    /// Explicit `log2(1/rho)` of the oracle each query phase opens, phase 0
+    /// being `log_inv_rate`; `None` is the progression `log_inv_rate + 3r`.
+    /// Nondecreasing.  A schedule with more rounds than entries continues the
+    /// progression by three, one with fewer drops the tail.
+    pub log_inv_rates: Option<&'static [usize]>,
+    /// Zero-credit floor in bits: each query count is raised to the least
+    /// count worth this many raw bits with no grind ([`zero_credit_floor_bits`]).
+    pub raw_floor: Option<f64>,
+}
+
+impl SizeTunedParams {
+    /// The rate each of `num_rounds` query phases opens.
+    pub fn queried_rates(&self, num_rounds: usize) -> Vec<usize> {
+        let mut rates: Vec<usize> = match self.log_inv_rates {
+            Some(list) => list.iter().copied().take(num_rounds).collect(),
+            None => Vec::new(),
+        };
+        if rates.is_empty() {
+            rates.push(self.log_inv_rate);
+        }
+        while rates.len() < num_rounds {
+            let last = *rates.last().unwrap();
+            rates.push(last + 3);
+        }
+        assert!(rates.windows(2).all(|w| w[0] <= w[1]), "queried rates must be nondecreasing");
+        assert_eq!(rates[0], self.log_inv_rate, "first queried rate is the starting rate");
+        rates
+    }
 }
 
 impl SizeTunedParams {
@@ -549,6 +620,16 @@ impl SizeTunedParams {
             query_pow: compress_query_grinding_bits(),
             fold_pow: compress_fold_grinding_bits(),
             batch_pow: compress_batch_grinding_bits(),
+            // An explicit first rate (`ZIREN_COMPRESS_LOG_INV_RATE`) selects the
+            // plain +3 progression again.
+            log_inv_rates: if crate::params::env_opt_usize("ZIREN_COMPRESS_LOG_INV_RATE", None)
+                .is_some()
+            {
+                None
+            } else {
+                Some(&COMPRESS_LOG_INV_RATES)
+            },
+            raw_floor: Some(zero_credit_floor_bits()),
         }
     }
 
@@ -575,6 +656,8 @@ impl SizeTunedParams {
             query_pow: 24,
             fold_pow: None,
             batch_pow: 24,
+            log_inv_rates: None,
+            raw_floor: None,
         }
     }
 
@@ -593,6 +676,8 @@ impl SizeTunedParams {
                 defaults.fold_pow,
             ),
             batch_pow: env("ZIREN_WRAP_BATCH_GRINDING_BITS", defaults.batch_pow),
+            log_inv_rates: None,
+            raw_floor: None,
         }
     }
 }
@@ -659,25 +744,28 @@ fn size_tuned_whir_config_for_target(
     let mut config = whir_config_for_fold_schedule(lsh, &folds, rem);
     config.starting_log_inv_rate = rate;
     let num_rounds = config.round_parameters.len();
+    let rates = params.queried_rates(num_rounds);
     let pow = params.query_pow;
     let m = params.johnson_m;
     let mut log_dim = lsh;
     for (r, rp) in config.round_parameters.iter_mut().enumerate() {
-        rp.log_inv_rate = rate + 3 * (r + 1);
-        rp.num_queries = min_queries_johnson_for_target(rate + 3 * r, pow, m, target);
+        // The oracle round `r` commits is the one phase `r + 1` opens; the last
+        // round commits nothing and keeps the next rate of the progression.
+        rp.log_inv_rate = rates.get(r + 1).copied().unwrap_or(rates[r] + 3);
+        rp.num_queries = queries_with_floor(rates[r], pow, m, target, params.raw_floor);
         rp.queries_pow_bits = pow;
         rp.ood_samples = 2;
         rp.pow_bits = (1..=rp.folding_factor)
             .map(|s| {
                 params.fold_pow.unwrap_or_else(|| {
-                    fold_grinding_bits_for_target(rate + 3 * r, log_dim - s, m, target)
+                    fold_grinding_bits_for_target(rates[r], log_dim - s, m, target)
                 })
             })
             .collect();
         log_dim -= rp.folding_factor;
     }
     config.final_queries =
-        min_queries_johnson_for_target(rate + 3 * (num_rounds - 1), pow, m, target);
+        queries_with_floor(rates[num_rounds - 1], pow, m, target, params.raw_floor);
     config.final_pow_bits = pow;
     config.batch_pow_bits = params.batch_pow;
     config
@@ -923,8 +1011,9 @@ mod tests {
     use super::{
         bits_per_query, bits_per_query_johnson, compress_johnson_m, compress_whir_config,
         core_round_johnson_m, core_whir_config, fold_soundness_bits, min_queries_johnson,
-        per_component_target_bits, size_tuned_whir_config_for_target, wrap_whir_config,
-        SizeTunedParams, DEFAULT_PER_COMPONENT_TARGET_BITS,
+        per_component_target_bits, shrink_whir_config, size_tuned_whir_config_for_target,
+        wrap_whir_config, zero_credit_floor_bits, SizeTunedParams, COMPRESS_LOG_INV_RATES,
+        DEFAULT_PER_COMPONENT_TARGET_BITS, DEFAULT_ZERO_CREDIT_FLOOR_BITS,
     };
     use crate::whir::config::WhirConfig;
 
@@ -935,7 +1024,12 @@ mod tests {
     /// (the stripe trees if there is one round).  Every phase must reach
     /// [`per_component_target_bits`] with the least query count that does,
     /// under the multiplicity `johnson_m` gives the oracle it opens.
-    fn check_query_counts(name: &str, config: &WhirConfig, johnson_m: impl Fn(usize) -> usize) {
+    fn check_query_counts(
+        name: &str,
+        config: &WhirConfig,
+        johnson_m: impl Fn(usize) -> usize,
+        raw_floor: Option<f64>,
+    ) {
         let target = per_component_target_bits();
         let check = |phase: &str, oracle: usize, rate: usize, queries: usize, pow: usize| {
             let m = johnson_m(oracle);
@@ -943,11 +1037,13 @@ mod tests {
                 if m == 0 { bits_per_query(rate) } else { bits_per_query_johnson(rate, m) };
             let bits = queries as f64 * per_query + pow as f64;
             assert!(bits >= target, "{name} {phase} at rate 2^-{rate}: {bits} bits < {target}");
-            assert_eq!(
-                queries,
-                min_queries_johnson(rate, pow, m),
-                "{name} {phase} at rate 2^-{rate}"
-            );
+            // The credited minimum, raised to the zero-credit floor if there is one.
+            let credited = min_queries_johnson(rate, pow, m);
+            let raw = raw_floor.map_or(0, |f| (f / per_query).ceil() as usize);
+            assert_eq!(queries, credited.max(raw), "{name} {phase} at rate 2^-{rate}");
+            if let Some(f) = raw_floor {
+                assert!(queries as f64 * per_query >= f, "{name} {phase}: raw below {f}");
+            }
         };
         let committed = config.round_parameters.len() - 1;
         let mut queried_rate = config.starting_log_inv_rate;
@@ -1000,7 +1096,12 @@ mod tests {
     fn core_query_counts_and_fold_grinds_reach_the_target() {
         for lsh in [20usize, 21, 22, 24] {
             let config = core_whir_config(lsh);
-            check_query_counts(&format!("core lsh {lsh}"), &config, core_round_johnson_m);
+            check_query_counts(
+                &format!("core lsh {lsh}"),
+                &config,
+                core_round_johnson_m,
+                Some(zero_credit_floor_bits()),
+            );
             check_fold_grinding(&format!("core lsh {lsh}"), lsh, &config, core_round_johnson_m);
         }
     }
@@ -1013,7 +1114,10 @@ mod tests {
     fn core_schedule_at_lsh_21_is_pinned() {
         let cfg = core_whir_config(21);
         let queries: Vec<usize> = cfg.round_parameters.iter().map(|rp| rp.num_queries).collect();
-        assert_eq!((&queries[..2], cfg.final_queries), (&[256, 60][..], 33));
+        // Zero-credit floor 112: 270 * 0.415037 = 112.06, 64 * 1.7776 = 113.8,
+        // 35 * 3.2776 = 114.7 raw (the credited counts were 256, 60, 33).
+        assert_eq!((&queries[..2], cfg.final_queries), (&[270, 64][..], 35));
+        assert_eq!(queries[2], 35);
         let folds: Vec<Vec<usize>> =
             cfg.round_parameters.iter().map(|rp| rp.pow_bits.clone()).collect();
         assert_eq!(folds, vec![vec![0, 0, 0], vec![9, 8, 7, 6, 5, 4], vec![11, 10, 9, 8, 7, 6]]);
@@ -1028,9 +1132,126 @@ mod tests {
         let m = compress_johnson_m();
         for lsh in [16usize, 19, 21] {
             let config = compress_whir_config(lsh);
-            check_query_counts(&format!("compress lsh {lsh}"), &config, |_| m);
+            check_query_counts(
+                &format!("compress lsh {lsh}"),
+                &config,
+                |_| m,
+                Some(zero_credit_floor_bits()),
+            );
             check_fold_grinding(&format!("compress lsh {lsh}"), lsh, &config, |_| m);
         }
+    }
+
+    /// The compress schedule at the default stacking height: explicit queried
+    /// rates `2^-[5, 9, 10, 12]`, Johnson `m = 1`, 135 queries, each phase and
+    /// each folding step at least 112 raw bits (the credited counts at 128
+    /// with 26 bits of grind would be 54, 27, 24, 19).
+    #[test]
+    fn compress_schedule_at_lsh_21_is_pinned() {
+        let cfg = compress_whir_config(21);
+        let queries: Vec<usize> = cfg.round_parameters.iter().map(|rp| rp.num_queries).collect();
+        assert_eq!((queries.clone(), cfg.final_queries), (vec![59, 29, 26, 21], 21));
+        let rates: Vec<usize> = cfg.round_parameters.iter().map(|rp| rp.log_inv_rate).collect();
+        assert_eq!(cfg.starting_log_inv_rate, 5);
+        assert_eq!(rates, vec![9, 10, 12, 15]);
+        assert_eq!(COMPRESS_LOG_INV_RATES, [5, 9, 10, 12]);
+        let m = compress_johnson_m();
+        assert_eq!(m, 1);
+        let floor = DEFAULT_ZERO_CREDIT_FLOOR_BITS;
+        let mut queried = vec![5usize];
+        queried.extend(&rates[..3]);
+        for (phase, (&q, &rate)) in queries.iter().zip(&queried).enumerate() {
+            let raw = q as f64 * bits_per_query_johnson(rate, m);
+            assert!(raw >= floor, "compress phase {phase}: {raw} raw bits");
+        }
+        let mut log_dim = 21usize;
+        for (r, rp) in cfg.round_parameters.iter().enumerate() {
+            for s in 1..=rp.folding_factor {
+                let raw = fold_soundness_bits(queried[r], log_dim - s, m);
+                assert!(raw >= floor, "compress round {r} fold {s}: {raw} raw bits");
+            }
+            log_dim -= rp.folding_factor;
+        }
+    }
+
+    /// The core schedule's every folding step is at least 112 raw bits too.
+    #[test]
+    fn core_folds_are_at_the_zero_credit_floor() {
+        let cfg = core_whir_config(21);
+        let mut rate = cfg.starting_log_inv_rate;
+        let mut log_dim = 21usize;
+        for (r, rp) in cfg.round_parameters.iter().enumerate() {
+            for s in 1..=rp.folding_factor {
+                let raw = fold_soundness_bits(rate, log_dim - s, core_round_johnson_m(r));
+                assert!(raw >= DEFAULT_ZERO_CREDIT_FLOOR_BITS, "core round {r} fold {s}: {raw}");
+            }
+            log_dim -= rp.folding_factor;
+            rate = rp.log_inv_rate;
+        }
+    }
+
+    /// Generalizing the rate vector leaves every other schedule as it was: the
+    /// rates of the core, shrink and wrap configs are the `start + 3(r + 1)`
+    /// progression the code used to hard-code, and explicit rates equal to
+    /// that progression resolve to the same config as the derived ones.
+    #[test]
+    fn explicit_rates_leave_the_other_schedules_unchanged() {
+        let legacy = |start: usize, n: usize| -> Vec<usize> {
+            (0..n).map(|r| start + 3 * (r + 1)).collect()
+        };
+        let rates_of = |c: &WhirConfig| -> Vec<usize> {
+            c.round_parameters.iter().map(|rp| rp.log_inv_rate).collect()
+        };
+        for lsh in [16usize, 19, 20, 21, 22, 24] {
+            let core = core_whir_config(lsh);
+            assert_eq!(core.starting_log_inv_rate, 1);
+            assert_eq!(rates_of(&core), legacy(1, core.round_parameters.len()), "core {lsh}");
+            let shrink = shrink_whir_config(lsh);
+            assert_eq!(shrink.starting_log_inv_rate, 2);
+            assert_eq!(rates_of(&shrink), legacy(2, shrink.round_parameters.len()), "shrink {lsh}");
+        }
+        for lsh in [16usize, 19, 21] {
+            let wrap = wrap_whir_config(lsh);
+            assert_eq!(wrap.starting_log_inv_rate, 3);
+            assert_eq!(rates_of(&wrap), legacy(3, wrap.round_parameters.len()), "wrap {lsh}");
+        }
+        // Explicit == derived for the wrap parameters and for the old compress ones.
+        static WRAP: [usize; 4] = [3, 6, 9, 12];
+        static OLD_COMPRESS: [usize; 4] = [5, 8, 11, 14];
+        let old_compress = SizeTunedParams {
+            log_inv_rate: 5,
+            round0_folding: 2,
+            later_folding: 4,
+            johnson_m: 3,
+            query_pow: 26,
+            fold_pow: None,
+            batch_pow: 27,
+            log_inv_rates: None,
+            raw_floor: None,
+        };
+        for (base, list) in [(SizeTunedParams::wrap_defaults(), &WRAP), (old_compress, &OLD_COMPRESS)] {
+            let explicit = SizeTunedParams { log_inv_rates: Some(&list[..]), ..base };
+            let t = DEFAULT_PER_COMPONENT_TARGET_BITS;
+            for lsh in [16usize, 19, 21] {
+                assert_eq!(
+                    size_tuned_whir_config_for_target(lsh, base, t),
+                    size_tuned_whir_config_for_target(lsh, explicit, t),
+                    "lsh {lsh}"
+                );
+            }
+        }
+        // The old compress schedule (rates +3, m = 3, 26 grind) still derives as before.
+        let cfg = size_tuned_whir_config_for_target(
+            21,
+            old_compress,
+            DEFAULT_PER_COMPONENT_TARGET_BITS,
+        );
+        let q: Vec<usize> = cfg.round_parameters.iter().map(|rp| rp.num_queries).collect();
+        assert_eq!((q, cfg.final_queries), (vec![45, 28, 20, 16], 16));
+        // Shrink keeps its credited counts (the wrap circuit is pinned to it).
+        let shrink = shrink_whir_config(21);
+        let sq: Vec<usize> = shrink.round_parameters.iter().map(|rp| rp.num_queries).collect();
+        assert_eq!((sq, shrink.final_queries), (vec![157, 47, 29], 29));
     }
 
     /// The same for the wrap schedule, under its own multiplicity.
@@ -1039,7 +1260,7 @@ mod tests {
         let m = SizeTunedParams::wrap().johnson_m;
         for lsh in [16usize, 19, 21] {
             let config = wrap_whir_config(lsh);
-            check_query_counts(&format!("wrap lsh {lsh}"), &config, |_| m);
+            check_query_counts(&format!("wrap lsh {lsh}"), &config, |_| m, None);
             check_fold_grinding(&format!("wrap lsh {lsh}"), lsh, &config, |_| m);
         }
     }
