@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::iter::{repeat, zip};
+use std::iter::zip;
 
 use itertools::Itertools;
 use p3_field::{
@@ -243,10 +243,8 @@ impl<const P: u8> FieldHasher<KoalaBear> for KoalaBearPoseidon2Ring<P> {
     type Digest = [KoalaBear; DIGEST_SIZE];
 
     fn constant_compress(input: [Self::Digest; 2]) -> Self::Digest {
-        let mut pre_iter = input.into_iter().flatten().chain(repeat(KoalaBear::ZERO));
-        let mut pre = core::array::from_fn(move |_| pre_iter.next().unwrap());
-        (inner_perm()).permute_mut(&mut pre);
-        pre[..DIGEST_SIZE].try_into().unwrap()
+        // Feed-forward truncation: the same compressor as the MMCS trees.
+        zkm_pcs::compress_digests(&inner_perm(), input)
     }
 }
 

@@ -212,9 +212,10 @@ impl<C: Config<F = KoalaBear>> CircuitV2Builder<C> for Builder<C> {
         state
     }
 
-    /// Applies the Poseidon2 compression function to the given array.
+    /// Applies the Poseidon2 compression function to the given array:
+    /// feed-forward truncation `prefix_8(P(x) + x)`.
     ///
-    /// Reference: [p3_symmetric::TruncatedPermutation]
+    /// Reference: `zkm_pcs::FeedForwardCompress`
     fn poseidon2_compress_v2(
         &mut self,
         input: impl IntoIterator<Item = Felt<C::F>>,
@@ -227,8 +228,10 @@ impl<C: Config<F = KoalaBear>> CircuitV2Builder<C> for Builder<C> {
         let pre: [Felt<C::F>; WIDTH] =
             collected.try_into().unwrap_or_else(|_| unreachable!("collected to WIDTH"));
         let post = self.poseidon2_permute_v2(pre);
-        let post: [Felt<C::F>; DIGEST_SIZE] = post[..DIGEST_SIZE].try_into().unwrap();
-        post
+        // Feed-forward: out[i] = P(x)[i] + x[i], as the host `FeedForwardCompress`.
+        let out: [Felt<C::F>; DIGEST_SIZE] =
+            core::array::from_fn(|i| self.eval(post[i] + pre[i]));
+        out
     }
 
     /// Runs FRI fold.
