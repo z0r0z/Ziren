@@ -332,7 +332,7 @@ mod tests {
     fn profile_digest_is_pinned() {
         assert_eq!(
             transcript_profile_digest_hex(),
-            "710e46b209b25db62d509a54178f561d0a8cf4f45e42926013bf93656ad45638",
+            "5366074d0fa14bc2743a1c4f3d792e061a716520331f199c70cc34c43fab4d74",
             "the transcript profile changed -- see this test's documentation",
         );
     }

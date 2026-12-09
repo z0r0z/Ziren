@@ -1575,7 +1575,7 @@ where
 /// Most bits of grinding the final mix `γ⋆` is given: what the last oracle's
 /// proximity-gap term falls short of the component target by (see
 /// [`final_mix_bits`]), rounded up.
-pub const ZK_FINAL_MIX_POW_BITS: usize = 23;
+pub const ZK_FINAL_MIX_POW_BITS: usize = 14;
 
 /// Bits ground after `µ⋆` is absorbed and before `γ⋆` is drawn.  The grind
 /// sits BEFORE the challenge it protects: an attempt at another `γ⋆` (another
@@ -1583,7 +1583,8 @@ pub const ZK_FINAL_MIX_POW_BITS: usize = 23;
 /// is known would only price the final queries, which `final_pow_bits`
 /// already does.  It is `final_pow_bits` capped at [`ZK_FINAL_MIX_POW_BITS`],
 /// so the test and hook schedules (which set every grind low) stay cheap and
-/// the shipped schedule (27) grinds exactly 23.
+/// the shipped schedule (27) grinds exactly 14: with Johnson `m = 1` the last oracle's
+/// mix is 116.39 raw bits, 13.1 short of the 129.5 credited target.
 pub fn final_mix_pow_bits(config: &WhirConfig) -> usize {
     config.final_pow_bits.min(ZK_FINAL_MIX_POW_BITS)
 }
@@ -1597,8 +1598,10 @@ pub fn final_mix_pow_bits(config: &WhirConfig) -> usize {
 pub fn final_mix_bits(last: &ZkStage, m: usize) -> f64 {
     // Maximum-degree convention: a row polynomial of `coefficients` entries has
     // degree `coefficients - 1`, and the BCHKS25 interpolant is charged with
-    // that degree.  It is the smaller (conservative) score, 107.62 against
-    // 107.66 bits at the shipped last stage (followup.md 3.1).
+    // that degree.  The rate rho = (coefficients - 1) / 2^domain_log is used for
+    // everything the bound reads: the interpolation degree, the list size and
+    // the proximity radius gamma = 1 - sqrt(rho) - sqrt(rho)/(2m) (the radius
+    // moves with rho, it is NOT kept at the coefficient-count radius).
     let log_inv_rate = last.domain_log as f64 - ((last.coefficients() - 1) as f64).log2();
     fold_soundness_bits_at(log_inv_rate, last.domain_log, m)
 }
@@ -1625,16 +1628,17 @@ pub fn fold_soundness_bits_at(log_inv_rate: f64, log_len: usize, m: usize) -> f6
     log_field - (3.0 * list + gap).log2()
 }
 
-/// The zk compact shrink schedule's parameters: the study's schedule (d),
-/// folds `[4, 4, 4, 4]` at queried rates `2^-[6, 9, 12, 14]`, Johnson
-/// multiplicity 3, 27 bits of query, folding and batching grind, two OOD
-/// samples, every component solved for 129.5 bits (so the union of the
-/// components stays at today's 127.2 bits), the final polynomial `2^5`.
+/// The zk compact shrink schedule's parameters: folds `[4, 4, 4, 4]` at
+/// queried rates `2^-[6, 9, 11, 13]`, Johnson multiplicity 1, 27 bits of
+/// query, folding and batching grind, two OOD samples, every component solved
+/// for 129.5 bits credited and, with no grind at all, for at least
+/// [`super::jagged::zero_credit_floor_bits`] (112) raw bits on every query phase and folding
+/// step, the final polynomial `2^5`.
 pub fn zk_compact_parameters() -> super::compact_params::CompactWhirParameters {
     super::compact_params::CompactWhirParameters {
         folds: alloc::vec![4, 4, 4, 4],
-        queried_log_inv_rates: alloc::vec![6, 9, 12, 14],
-        johnson_m: 3,
+        queried_log_inv_rates: alloc::vec![6, 9, 11, 13],
+        johnson_m: 1,
         component_target_bits: 129.5,
         query_grinding_bits: 27,
         folding_grinding_bits: 27,
@@ -1656,6 +1660,7 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
     let mut cfg = params.resolve(lsh).expect("valid zk compact WHIR parameters");
     let target = params.component_target_bits;
     let m = params.johnson_m;
+    let floor = super::jagged::zero_credit_floor_bits();
     let n = cfg.round_parameters.len();
     loop {
         let stages = zk_stages(&cfg, lsh);
@@ -1667,7 +1672,10 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
                 cfg.final_pow_bits
             };
             let bits = bits_per_query_johnson_at(stage.log_inv_rate(), m);
-            let queries = ((target - pow as f64) / bits).ceil() as usize;
+            // The credited count, raised to the count worth the zero-credit
+            // floor with no grind.
+            let credited = ((target - pow as f64) / bits).ceil() as usize;
+            let queries = credited.max((floor / bits).ceil() as usize);
             let slot = if s + 1 < n {
                 &mut cfg.round_parameters[s].num_queries
             } else {
@@ -1693,6 +1701,11 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
             assert!(
                 bits >= target,
                 "zk compact schedule: stage {s} folding step {step} at {bits} bits < {target}"
+            );
+            let raw = fold_soundness_bits_at(stage.log_inv_rate(), log_len, m);
+            assert!(
+                raw >= floor,
+                "zk compact schedule: stage {s} folding step {step} at {raw} raw bits < {floor}"
             );
         }
     }
@@ -2192,6 +2205,33 @@ mod structure_tests {
         }
     }
 
+    /// The shipped step-3 schedule: Johnson `m = 1`, nominal rates
+    /// `2^-[6, 9, 11, 13]`, every query phase and folding step at least 112 raw
+    /// bits with no grind.
+    #[test]
+    fn the_zk_compact_schedule_is_at_the_zero_credit_floor() {
+        let params = zk_compact_parameters();
+        assert_eq!(params.johnson_m, 1);
+        assert_eq!(params.queried_log_inv_rates, vec![6, 9, 11, 13]);
+        let cfg = zk_compact_whir_config(21);
+        let stages = zk_stages(&cfg, 21);
+        let queries: Vec<usize> = stages.iter().map(|s| s.queries).collect();
+        assert_eq!(queries, vec![47, 29, 23, 21], "stages {stages:?}");
+        for (s, stage) in stages.iter().enumerate() {
+            let raw = stage.queries as f64 * bits_per_query_johnson_at(stage.log_inv_rate(), 1);
+            assert!(raw >= 112.0, "stage {s}: queries are worth {raw} raw bits");
+            let ff = cfg.round_parameters[s].folding_factor;
+            for step in 1..=ff {
+                let raw = fold_soundness_bits_at(
+                    stage.log_inv_rate(),
+                    stage.domain_log + ff - step,
+                    1,
+                );
+                assert!(raw >= 112.0, "stage {s} fold {step}: {raw} raw bits");
+            }
+        }
+    }
+
     /// F2: the final mix `γ⋆` is a proximity-gap step at the last oracle's
     /// rate; with its grind (before the challenge) it meets the component
     /// target, and without the grind it does not.
@@ -2201,11 +2241,10 @@ mod structure_tests {
         let cfg = zk_compact_whir_config(21);
         let last = *zk_stages(&cfg, 21).last().unwrap();
         let raw = final_mix_bits(&last, params.johnson_m);
-        // The review's 107.583491 bits is the pre-F1 geometry; the extra pad
-        // row of stage 3 moves the last oracle's rate a little.
-        assert!((raw - 107.6).abs() < 0.2, "the final mix is about 107.6 bits, got {raw}");
-        // Maximum-degree convention (55 coefficients, degree 54): 107.623941.
-        assert!((raw - 107.623941).abs() < 1e-4, "max-degree final mix, got {raw}");
+        // Johnson m = 1 at the last oracle's rate: well above the 112 raw floor
+        // (the m = 3 schedule scored 107.62 here).  Maximum-degree convention.
+        assert!(raw >= 112.0, "the final mix is {raw} raw bits");
+        assert!((raw - 116.390452).abs() < 1e-3, "max-degree final mix, got {raw}");
         let pow = final_mix_pow_bits(&cfg);
         assert_eq!(pow, ZK_FINAL_MIX_POW_BITS);
         assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");
