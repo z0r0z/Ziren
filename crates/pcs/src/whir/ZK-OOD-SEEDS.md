@@ -443,7 +443,7 @@ In `zk_stages`, add one pad row when `aux·width` is a power of two.
 
 - Stage sizes and transcripts change.
 - `shrink_key_digest` (`crates/pcs/src/shrink/zk.rs`, around line 291) serializes `WhirConfig` but not the stage layout `zk_stages` derives from it.
-- So also bump the key's version string (`ziren-zk-compact-shrink-key-v1`); otherwise old and new provers share one key digest.
+- The schedule the digest serializes carries the query counts and grind bits these changes move, so the key identity changes with them; the version string is not bumped (it versions the key domain, pre-launch).
 
 ## 7. Tests (proposal: add to `mod tests` in `zk.rs`)
 
@@ -691,7 +691,7 @@ I could not read the paper (see §9).
   Stage 3 now has `aux = 5` (`aux_len = 80`), 18 seeds, 17 final queries and a 55-coefficient final polynomial (before: 4, 17, 16, 53); its rate moves from `2^-13.272` to `2^-13.219`.
   Stages 0 to 2 are unchanged.
   T3 is now the ordinary test `every_ood_sample_separates_main_from_aux`, plus `no_stage_has_a_power_of_two_aux_block` for every shipped stage.
-  The key string is `ziren-zk-compact-shrink-key-v2`.
+  The key string stays `ziren-zk-compact-shrink-key-v1` (the tag versions the key domain, nothing has launched; identity comes from the serialized schedule, which the final-mix grind and the query counts reach).
 - **F2 fixed** with a grind BEFORE `γ⋆` (`final_mix_pow_bits`, 23 bits at the shipped schedule, the last entry of `folding_pow`).
   A grind after `γ⋆` is known cannot price the event that `γ⋆` is bad (the existing final grind sits after `D` and prices the queries only).
   The proximity-gap term of the last oracle is 107.66 bits at the new geometry (107.58 at the old one, which is the review's figure); 107 + 23 = 130 >= 129.5.

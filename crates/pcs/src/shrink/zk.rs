@@ -286,7 +286,7 @@ pub fn zk_shrink_key_digest<S: HashSuite>(
         integer(bytes, value.len());
         bytes.extend(value.as_bytes());
     }
-    let mut bytes = b"ziren-zk-compact-shrink-key-v2".to_vec();
+    let mut bytes = b"ziren-zk-compact-shrink-key-v1".to_vec();
     name(&mut bytes, S::ID);
     integer(&mut bytes, S::ABSORB_CAP_BYTES);
     for domain in [S::KEY_DOMAIN, S::ROOT_DOMAIN, S::TRANSCRIPT_DOMAIN] {
