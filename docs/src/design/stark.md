@@ -69,7 +69,7 @@ The production schedule for a core shard (`core_whir_config` in `crates/pcs/src/
 | Stacking height | \\( 2^{21} \\) |
 | Starting rate | \\( \rho = 2^{-1} \\); each committed round divides it by 8 |
 | Folding factors | 3, then 6, 6 |
-| Queries per committed round | 256, 60 (final: 33) |
+| Queries per committed round | 270, 64 (final: 35) |
 | Out-of-domain samples | 2 per committed round |
 | Query grinding | 22 bits (`ZIREN_WHIR_QUERY_GRINDING_BITS`) |
 | Folding grinding | none in the first round, then 4 to 11 bits per folding challenge |
@@ -80,15 +80,15 @@ The query counts are not listed in the code but solved. The first oracle, the st
 
 | Oracle | Rate | Regime | Bits per query | Queries | Grinding | Total bits |
 |---|---|---|---|---|---|---|
-| Stripe trees (round 0) | 2<sup>-1</sup> | unique decoding | 0.415 | 256 | 22 | 128.25 |
-| Round 0 fold (round 1) | 2<sup>-4</sup> | Johnson, m = 3 | 1.778 | 60 | 22 | 128.66 |
-| Round 1 fold (final queries) | 2<sup>-7</sup> | Johnson, m = 3 | 3.278 | 33 | 22 | 130.16 |
+| Stripe trees (round 0) | 2<sup>-1</sup> | unique decoding | 0.415 | 270 | 22 | 134.06 |
+| Round 0 fold (round 1) | 2<sup>-4</sup> | Johnson, m = 3 | 1.778 | 64 | 22 | 135.77 |
+| Round 1 fold (final queries) | 2<sup>-7</sup> | Johnson, m = 3 | 3.278 | 35 | 22 | 136.72 |
 
-One query fewer in any row falls below 128 bits.
+The counts are the least that also keep every phase at 112 raw bits with no grinding credited (the zero-credit floor), which is why they sit above the least count that reaches 128 with the grind. The figures come from the `soundcalc_params` census, which prints them from the same accessors the prover reads.
 
 Under the Johnson bound a folding challenge has to beat the list of codewords near the oracle, so each folding challenge of the later rounds grinds what its own error needs to reach the target. The first round folds an oracle with one codeword in range and needs no grinding.
 
-The target applies to each component. A shard transcript has about two dozen components, and a union bound over them gives about 124 bits. Lowering a grinding parameter through the environment raises the query counts instead of weakening a round. These are bounds on the interactive protocol; the Fiat-Shamir transformation costs a further factor in the number of hash queries an adversary makes.
+The target applies to each component, counting each component's proof of work as a full credit (a cost model: statistical soundness without the grind is the raw figure, at least 112 bits for the query phases and folding steps, and 115.7 bits for the core machine's LogUp-GKR term). A shard transcript has about two dozen components, and a union bound over them gives about 124 bits. Lowering a grinding parameter through the environment raises the query counts instead of weakening a round. These are bounds on the interactive protocol; the Fiat-Shamir transformation costs a further factor in the number of hash queries an adversary makes.
 
 ## Verification
 
