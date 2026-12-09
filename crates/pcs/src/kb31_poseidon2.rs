@@ -195,9 +195,11 @@ pub mod koala_bear_poseidon2 {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum KoalaBearPoseidon2Type {
         Default,
         Compressed,
+        UltraCompressed,
     }
 
     /// The `P` of the ring that proves under the core WHIR schedule
@@ -299,7 +301,7 @@ pub mod koala_bear_poseidon2 {
             let dft = Dft::default();
             let fri_config = ultra_compressed_fri_config();
             let pcs = Pcs::new(dft, val_mmcs, fri_config.clone());
-            Self { pcs, perm, fri_config, config_type: KoalaBearPoseidon2Type::Compressed }
+            Self { pcs, perm, fri_config, config_type: KoalaBearPoseidon2Type::UltraCompressed }
         }
 
         /// Get a reference to the FRI configuration.
@@ -310,10 +312,15 @@ pub mod koala_bear_poseidon2 {
 
     impl<const P: u8> Clone for KoalaBearPoseidon2Ring<P> {
         fn clone(&self) -> Self {
-            match self.config_type {
-                KoalaBearPoseidon2Type::Default => Self::new(),
-                KoalaBearPoseidon2Type::Compressed => Self::compressed(),
-            }
+            // Copy the already resolved parameters: re-calling a constructor
+            // would change the mode (ultra-compressed) and re-read `FRI_QUERIES`.
+            let perm = self.perm.clone();
+            let hash = MyHash::new(perm.clone());
+            let compress = MyCompress::new(perm.clone());
+            let val_mmcs = ValMmcs::new(hash, compress, 0);
+            let fri_config = self.fri_config.clone();
+            let pcs = Pcs::new(Dft::default(), val_mmcs, fri_config.clone());
+            Self { pcs, perm, fri_config, config_type: self.config_type }
         }
     }
 
@@ -324,11 +331,23 @@ pub mod koala_bear_poseidon2 {
     }
 
     /// Implement serialization manually instead of using serde to avoid cloning the config.
+    ///
+    /// The wire form is only the marker (kept byte-for-byte), so the selected
+    /// mode and parameters are NOT carried: `Deserialize` always rebuilds
+    /// [`KoalaBearPoseidon2Ring::new`].  A `Compressed` config therefore comes
+    /// back as the default one, and the caller must rebuild it with the same
+    /// constructor.  The `UltraCompressed` mode, which no production path
+    /// uses, refuses to serialize rather than silently change mode.
     impl<const P: u8> Serialize for KoalaBearPoseidon2Ring<P> {
         fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
         where
             S: serde::Serializer,
         {
+            if self.config_type == KoalaBearPoseidon2Type::UltraCompressed {
+                return Err(serde::ser::Error::custom(
+                    "the ultra-compressed config cannot be serialized: the wire form drops the mode",
+                ));
+            }
             std::marker::PhantomData::<KoalaBearPoseidon2Ring<P>>.serialize(serializer)
         }
     }
@@ -743,5 +762,44 @@ mod feed_forward_tests {
             crate::jagged_pcs::jagged_hash_bind_modified(raw, &rc, &cc),
             compress_digests(&perm, [raw, hash])
         );
+    }
+
+    /// Every constructor keeps the same effective config through `clone` and
+    /// serde, including with an explicit `FRI_QUERIES` override set.
+    #[test]
+    fn config_clone_and_serde_keep_the_resolved_parameters() {
+        use crate::koala_bear_poseidon2::KoalaBearPoseidon2Ring as R;
+        type C = R<0>;
+        let sig = |c: &C| {
+            let f = c.get_fri_config();
+            (f.log_blowup, f.num_queries, f.query_proof_of_work_bits)
+        };
+        let ctors: [(&str, fn() -> C); 3] =
+            [("default", C::new), ("compressed", C::compressed), ("ultra", C::ultra_compressed)];
+        for (name, mk) in ctors {
+            let c = mk();
+            let before = sig(&c);
+            // Clone while the env override is set: must not re-read it.
+            std::env::set_var("FRI_QUERIES", "7");
+            let d = c.clone();
+            let e = d.clone();
+            std::env::remove_var("FRI_QUERIES");
+            assert_eq!(sig(&d), before, "{name}: clone keeps parameters");
+            assert_eq!(sig(&e), before, "{name}: clone of a clone keeps parameters");
+            match name {
+                "ultra" => {
+                    assert_eq!(before.0, 3);
+                    assert!(bincode::serialize(&c).is_err(), "ultra refuses to serialize");
+                }
+                _ => {
+                    // Documented: the wire form carries only the marker, so the
+                    // result is the default config.
+                    let back: C = bincode::deserialize(&bincode::serialize(&c).unwrap()).unwrap();
+                    assert_eq!(sig(&back), sig(&C::new()));
+                }
+            }
+        }
+        assert_eq!(sig(&C::compressed()).0, 2);
+        assert_eq!(sig(&C::ultra_compressed()).1, 28);
     }
 }
