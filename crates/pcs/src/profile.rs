@@ -139,6 +139,12 @@ pub fn transcript_profile() -> alloc::vec::Vec<ProfileEntry> {
         //        columns (the even split), so the column heights are a function
         //        of the round's cells and its committed area.
         ("jagged.padding_split_pinned", 1),
+        // rev 1: the Merkle node compression is feed-forward truncation,
+        //        `prefix8(P(x) + x)` with `x = L || R`, not the raw truncation
+        //        `prefix8(P(x))` (rev 0, which a public inverse of `P` turns into
+        //        chosen-output preimages). A key built over the other mode must
+        //        not share this digest.
+        ("merkle.node_compression_feed_forward", 1),
     ]
 }
 
@@ -332,7 +338,7 @@ mod tests {
     fn profile_digest_is_pinned() {
         assert_eq!(
             transcript_profile_digest_hex(),
-            "5366074d0fa14bc2743a1c4f3d792e061a716520331f199c70cc34c43fab4d74",
+            "33571d26120d736b0c9756710a33860f4248ef1420e74317001b107676267f82",
             "the transcript profile changed -- see this test's documentation",
         );
     }
