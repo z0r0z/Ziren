@@ -150,7 +150,7 @@ pub fn shrink_whir_config(lsh: usize) -> WhirConfig {
 }
 
 /// Stripes a core (or shrink) proof batches at most; the schedule is checked here.
-pub const CORE_MAX_STRIPES: usize = 672;
+pub const CORE_MAX_STRIPES: usize = 688;
 
 fn core_schedule(lsh: usize, start: usize, raw_floor: Option<f64>) -> WhirConfig {
     let mut config = core_whir_config_without_batch_grind(lsh, start, raw_floor);
@@ -227,9 +227,9 @@ pub fn query_grinding_bits() -> usize {
 /// Grinding bits on the stripe batching.
 ///
 /// The batch combines every stripe of both committed rounds with the powers of
-/// one challenge, at most 672 stripes on a core shard, and its error is the
+/// one challenge, at most 688 stripes on a core shard, and its error is the
 /// proximity-gap error of the first code over that many words,
-/// `(t - 1) · ((1 - rho)/2 · n + 1) / |F|`: 123 bits at `t = 672`.  The grind
+/// `(t - 1) · ((1 - rho)/2 · n + 1) / |F|`: about 123 bits at `t = 688`.  The grind
 /// leaves that error as it is and makes each attempt at another challenge
 /// cost `2^14` hashes, so the term counts as 138 bits of work, above the
 /// query rounds, for one grind of `2^14` per opening.

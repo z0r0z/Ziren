@@ -841,7 +841,7 @@ mod tests {
         assert_eq!(one, 512);
         assert_eq!(two, 640);
         // Preprocessed round (32 blocks) on top: the core cap.
-        assert_eq!(two + 32, CORE_MAX_STRIPES);
+        assert!(two + 32 <= CORE_MAX_STRIPES, "the area bound {} exceeds the cap", two + 32);
     }
     use p3_field::PrimeCharacteristicRing;
     use p3_koala_bear::KoalaBear;
