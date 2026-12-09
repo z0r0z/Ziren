@@ -72,6 +72,11 @@ produces is conservative"
 kind column ({widest_chip})",
         max_fields + 1
     );
+    println!(
+        "lookup_raw_bits = {:.1}   # LogUp-GKR (2023/1284, Props 1 and 2) before the grind, at this machine's \
+fixed row cube; the grind adds `grinding_bits_lookup`",
+        zkm_pcs::logup_gkr::lookup_raw_bits(interactions, machine.max_log_row_count(), max_fields + 1)
+    );
     println!();
 }
 
