@@ -25,13 +25,13 @@ pub struct CompactWhirParameters {
 impl Default for CompactWhirParameters {
     fn default() -> Self {
         Self {
-            folds: vec![1, 3, 4, 4, 4],
-            queried_log_inv_rates: vec![4, 6, 8, 10, 12],
-            johnson_m: 3,
-            component_target_bits: 128.0,
-            query_grinding_bits: 27,
-            folding_grinding_bits: 27,
-            batching_grinding_bits: 27,
+            folds: vec![3, 4, 4, 3, 3],
+            queried_log_inv_rates: vec![6, 7, 9, 10, 11],
+            johnson_m: 1,
+            component_target_bits: 145.0,
+            query_grinding_bits: 28,
+            folding_grinding_bits: 28,
+            batching_grinding_bits: 28,
             ood_samples: 2,
         }
     }
@@ -144,17 +144,17 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_height_allows_rate_four_at_first_fold_one() {
+    fn default_is_schedule_q6() {
         let p = CompactWhirParameters::default();
         let cfg = p.resolve(21).unwrap();
-        assert_eq!(cfg.final_poly_log_degree, 5);
-        assert_eq!(cfg.final_queries, 18);
+        assert_eq!(cfg.final_poly_log_degree, 4);
+        assert_eq!(cfg.final_queries, 24);
         assert_eq!(
             cfg.round_parameters.iter().map(|r| r.num_queries).collect::<Vec<_>>(),
-            vec![57, 37, 27, 22, 18]
+            vec![49, 41, 30, 27, 24]
         );
         let mut bad = p;
-        bad.queried_log_inv_rates[0] = 5;
+        bad.queried_log_inv_rates[0] = 22;
         assert!(bad.resolve(21).is_err());
     }
 
