@@ -56,6 +56,21 @@ const fn ceil_log2(n: usize) -> usize {
     n.next_power_of_two().trailing_zeros() as usize
 }
 
+/// Bits a grind of `bits` nominal bits is worth on the Poseidon2 challenger,
+/// exactly: its `check_witness` accepts a base-field sample whose low `bits`
+/// bits are zero, which is `⌊(p − 1)/2^bits⌋ + 1` of the `p` elements, so the
+/// work is `log2(p / that)`: 27 bits are worth 26.98868, 28 bits 27.98868, 23
+/// bits 22.99433, not the nominal integers (CODE-REVIEW 3.4).  The Keccak
+/// ring's sample is a uniform integer, for which this is conservative.
+pub fn effective_grind_bits(bits: usize) -> f64 {
+    if bits == 0 {
+        return 0.0;
+    }
+    let p = <crate::InnerVal as p3_field::PrimeField64>::ORDER_U64;
+    let accepted = (p - 1) / (1u64 << bits) + 1;
+    (p as f64 / accepted as f64).log2()
+}
+
 /// One stage's counts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StageBudget {
@@ -85,19 +100,31 @@ pub struct StageBudget {
 /// seeds outnumber queries, the fold's mask covers what its sumcheck reveals
 /// and the pad covers the out-of-domain samples.
 fn structural_checks(check: &mut impl FnMut(bool, String), s: usize, st: &StageBudget) {
+    structural_counts(
+        check,
+        s,
+        (st.queries, st.seeds),
+        (st.mask_revealed, st.mask_coefficients),
+        st.ood_pad,
+    );
+}
+
+fn structural_counts(
+    check: &mut impl FnMut(bool, String),
+    s: usize,
+    (queries, seeds): (usize, usize),
+    (mask_revealed, mask_coefficients): (usize, usize),
+    ood_pad: Option<(usize, usize)>,
+) {
     check(
-        st.queries < st.seeds,
-        alloc::format!("stage {s} row seeds: {} queries, {} seeds", st.queries, st.seeds),
+        queries < seeds,
+        alloc::format!("stage {s} row seeds: {queries} queries, {seeds} seeds"),
     );
     check(
-        st.mask_revealed <= st.mask_coefficients,
-        alloc::format!(
-            "stage {s} mask: {} revealed, {} coefficients",
-            st.mask_revealed,
-            st.mask_coefficients
-        ),
+        mask_revealed <= mask_coefficients,
+        alloc::format!("stage {s} mask: {mask_revealed} revealed, {mask_coefficients} coefficients"),
     );
-    if let Some((pad, samples)) = st.ood_pad {
+    if let Some((pad, samples)) = ood_pad {
         check(samples <= pad, alloc::format!("stage {s} ood pad: {samples} > {pad}"));
     }
 }
@@ -149,8 +176,11 @@ impl ZkBudget {
                 let pad = stage.aux * stage.width - ZK_MASK_COORDS * stage.width - stage.carried;
                 (Some((pad, rounds[s - 1].ood_samples)), stage.width * EF_DIM)
             };
-            let pow =
-                if s + 1 < n { rounds[s].queries_pow_bits } else { config.final_pow_bits } as f64;
+            let pow = effective_grind_bits(if s + 1 < n {
+                rounds[s].queries_pow_bits
+            } else {
+                config.final_pow_bits
+            });
             let rate = stage.log_inv_rate();
             let fold_bits = (1..=rounds[s].folding_factor)
                 .map(|step| {
@@ -160,7 +190,7 @@ impl ZkBudget {
                         m,
                     )
                     .floor()
-                        + rounds[s].pow_bits[step - 1] as f64
+                        + effective_grind_bits(rounds[s].pow_bits.get(step - 1).copied().unwrap_or(0))
                 })
                 .fold(f64::INFINITY, f64::min);
             StageBudget {
@@ -191,7 +221,7 @@ impl ZkBudget {
             random_rows: crate::shard_level::zk::zk_random_rows_for_dim(EF_DIM),
             final_mix_bits: crate::whir::zk::final_mix_bits(stages.last().expect("a stage"), m)
                 .floor()
-                + crate::whir::zk::final_mix_pow_bits(config) as f64,
+                + effective_grind_bits(crate::whir::zk::final_mix_pow_bits(config)),
             target_bits: params.component_target_bits,
         }
     }
@@ -203,16 +233,42 @@ impl ZkBudget {
     ///
     /// [`zk_stages`]: crate::whir::zk::zk_stages
     pub fn stage_violations(config: &WhirConfig, lsh: usize) -> Vec<String> {
-        let layout = ZkCellLayout::for_shard(EF_DIM, 20, 1);
-        let budget = Self::for_schedule(config, lsh, &layout, 1, 1);
         let mut out = Vec::new();
         let mut check = |ok: bool, what: String| {
             if !ok {
                 out.push(what);
             }
         };
-        for (s, st) in budget.stages.iter().enumerate() {
-            structural_checks(&mut check, s, st);
+        // The shape the folds read, checked explicitly: a short `pow_bits`
+        // is a violation, not a panic.
+        for (s, rp) in config.round_parameters.iter().enumerate() {
+            check(
+                rp.pow_bits.len() == rp.folding_factor,
+                alloc::format!(
+                    "stage {s} folding grind: {} entries for {} folds",
+                    rp.pow_bits.len(),
+                    rp.folding_factor
+                ),
+            );
+        }
+        // The counts come from the geometry alone, not from the numerical
+        // fold calculation.
+        let stages = zk_stages_unchecked(config, lsh);
+        for (s, st) in stages.iter().enumerate() {
+            let k = st.width.trailing_zeros() as usize;
+            let pad = (s > 0).then(|| {
+                (
+                    st.aux * st.width - ZK_MASK_COORDS * st.width - st.carried,
+                    config.round_parameters[s - 1].ood_samples,
+                )
+            });
+            structural_counts(
+                &mut check,
+                s,
+                (st.queries, st.seeds),
+                (1 + FOLD_MESSAGE_FREE * k, ZK_MASK_COORDS * (k + 1)),
+                pad,
+            );
         }
         out
     }
@@ -391,6 +447,40 @@ mod tests {
             let errors = ZkErrors::new(&budget, &layout, i);
             assert!(errors.soundness_bits >= 140, "{errors}");
             assert!(errors.simulation_bits >= 128, "{errors}");
+        }
+    }
+
+    /// `stage_violations` reports a short folding-grind vector instead of
+    /// panicking, and leaves it to the numerical budget to be quiet about it.
+    #[test]
+    fn stage_violations_survive_a_short_pow_vector() {
+        let lsh = DEFAULT_LOG_STACKING_HEIGHT as usize;
+        let mut config = zk_compact_whir_config(lsh);
+        assert!(ZkBudget::stage_violations(&config, lsh).is_empty());
+        config.round_parameters[1].pow_bits.pop();
+        let v = ZkBudget::stage_violations(&config, lsh);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("stage 1 folding grind"), "{v:?}");
+        let layout = ZkCellLayout::for_shard(EF_DIM, 20, 1);
+        let _ = ZkBudget::for_schedule(&config, lsh, &layout, 1, 1);
+    }
+
+    /// Exact low-bit sampling (CODE-REVIEW 3.4) and the margins it leaves.
+    #[test]
+    fn effective_grind_bits_are_exact() {
+        assert_eq!(effective_grind_bits(0), 0.0);
+        for (bits, effective) in [(23, 22.994331250590406), (27, 26.98868468744926), (28, 27.98868468744926)] {
+            assert!((effective_grind_bits(bits) - effective).abs() < 1e-9, "{bits}");
+        }
+        // The shipped schedule's floor margins with the effective credit.
+        let lsh = DEFAULT_LOG_STACKING_HEIGHT as usize;
+        let config = zk_compact_whir_config(lsh);
+        let layout = ZkCellLayout::for_shard(EF_DIM, 20, 1);
+        let budget = ZkBudget::for_schedule(&config, lsh, &layout, 1, 1);
+        assert!(budget.final_mix_bits >= budget.target_bits, "{budget}");
+        for st in &budget.stages {
+            assert!(st.query_bits >= budget.target_bits, "{budget}");
+            assert!(st.fold_bits >= budget.target_bits, "{budget}");
         }
     }
 

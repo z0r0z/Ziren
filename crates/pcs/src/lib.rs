@@ -65,9 +65,17 @@ pub mod zk_test_hooks;
 // nothing.  It refuses to compile unless the build opts in explicitly with
 // `ZKM_ZK_TEST_HOOKS=1` in the environment (the zk tests' command line), so
 // that no feature unification can switch it on unnoticed.
+#[cfg(any(test, feature = "zk-test-hooks"))]
+const fn test_hooks_opt_in(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => v.len() == 1 && v.as_bytes()[0] == b'1',
+        None => false,
+    }
+}
+
 #[cfg(feature = "zk-test-hooks")]
 const _: () = assert!(
-    option_env!("ZKM_ZK_TEST_HOOKS").is_some(),
+    test_hooks_opt_in(option_env!("ZKM_ZK_TEST_HOOKS")),
     "the `zk-test-hooks` feature breaks zero knowledge and soundness on purpose; it builds only \
      with ZKM_ZK_TEST_HOOKS=1 set, for the zk tests"
 );
@@ -95,3 +103,15 @@ pub use traces::Traces;
 pub use types::*;
 pub use verifier::*;
 pub use word::*;
+
+#[cfg(test)]
+mod test_hooks_guard_tests {
+    /// Only the value `1` opts in: not `0`, not empty, not `10`.
+    #[test]
+    fn the_test_hooks_opt_in_needs_the_value_one() {
+        assert!(super::test_hooks_opt_in(Some("1")));
+        for v in [None, Some(""), Some("0"), Some("10"), Some("true"), Some(" 1")] {
+            assert!(!super::test_hooks_opt_in(v), "{v:?}");
+        }
+    }
+}
