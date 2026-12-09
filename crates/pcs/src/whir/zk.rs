@@ -2309,13 +2309,15 @@ mod structure_tests {
         assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");
         assert!(raw.floor() + pow as f64 >= params.component_target_bits, "{raw} + {pow}");
         assert!(raw.floor() + (pow - 1) as f64 <= params.component_target_bits, "one bit fewer fails");
-        // With the exact low-bit credit (22.99433 for 23 bits): margin 0.49.
+        // With the exact credit at the shipped grind (`pow` bits): margin below one bit.
         let credit = terminal_mix_credit(&cfg, 21);
         assert!(credit >= params.component_target_bits, "{credit}");
         assert!(credit - params.component_target_bits < 1.0, "{credit}");
         // A shorter grind fails the resolver's assertion.
         let mut weak = cfg.clone();
-        weak.final_pow_bits = 20;
+        // The grind is capped at ZK_FINAL_MIX_POW_BITS, so weaken below the cap.
+        weak.final_pow_bits = ZK_FINAL_MIX_POW_BITS - 1;
+        assert_eq!(final_mix_pow_bits(&weak), ZK_FINAL_MIX_POW_BITS - 1);
         assert!(terminal_mix_credit(&weak, 21) < params.component_target_bits);
     }
 }
