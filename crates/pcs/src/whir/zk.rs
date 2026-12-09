@@ -1598,6 +1598,16 @@ pub fn final_mix_bits(last: &ZkStage, m: usize) -> f64 {
     fold_soundness_bits_at(last.log_inv_rate(), last.domain_log, m)
 }
 
+/// The terminal mix `γ⋆` of `config` at `lsh` in bits: the last oracle's
+/// proximity-gap term, floored, plus the exact credit of the grind before the
+/// challenge ([`final_mix_pow_bits`]).  The production resolver asserts it
+/// reaches the component target.
+pub fn terminal_mix_credit(config: &WhirConfig, lsh: usize) -> f64 {
+    let last = *zk_stages(config, lsh).last().expect("a stage");
+    final_mix_bits(&last, zk_compact_parameters().johnson_m).floor()
+        + crate::zk_budget::effective_grind_bits(final_mix_pow_bits(config))
+}
+
 /// What one query is worth at the fractional rate `2^-log_inv_rate` under the
 /// Johnson bound with multiplicity `m`: `−log2(sqrt(ρ)·(1 + 1/(2m)))`.
 pub fn bits_per_query_johnson_at(log_inv_rate: f64, m: usize) -> f64 {
@@ -1684,13 +1694,16 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
         for step in 1..=rp.folding_factor {
             let log_len = stage.domain_log + rp.folding_factor - step;
             let bits = fold_soundness_bits_at(stage.log_inv_rate(), log_len, m).floor()
-                + rp.pow_bits[step - 1] as f64;
+                + crate::zk_budget::effective_grind_bits(rp.pow_bits[step - 1]);
             assert!(
                 bits >= target,
                 "zk compact schedule: stage {s} folding step {step} at {bits} bits < {target}"
             );
         }
     }
+    // Defense in depth: the terminal mix γ⋆ meets the target with its grind.
+    let mix = terminal_mix_credit(&cfg, lsh);
+    assert!(mix >= target, "zk compact schedule: the final mix at {mix} bits < {target}");
     // Test-only: every grind at the hooks' bits, the queries unchanged.
     #[cfg(any(test, feature = "zk-test-hooks"))]
     if let Some(g) = crate::zk_test_hooks::grinding_bits() {
@@ -1974,6 +1987,49 @@ mod $name {
         assert!(verify(&a, &pb).is_err(), "a proof binds its own commitment");
     }
 
+    /// With no final-mix grind (`final_pow_bits = 0`) the trailing
+    /// `folding_pow` entry is the zero witness: an honest proof verifies, and
+    /// a nonzero witness in that slot is refused (a zero-bit grind accepts
+    /// only the canonical zero).
+    #[test]
+    fn a_zero_bit_terminal_mix_grind_accepts_only_zero() {
+        let _serial = crate::zk_test_hooks::serial();
+        let mut cfg = config();
+        cfg.final_pow_bits = 0;
+        assert_eq!(final_mix_pow_bits(&cfg), 0);
+        let inst = instance(21, false);
+        let proof = open_zk_whir_rounds::<Ch, Mmcs, _, _>(
+            &[&inst.prep, &inst.main],
+            inst.point.clone(),
+            &shard_claims(&inst),
+            jagged(&inst),
+            &mut Ch::new(),
+            $make(),
+            Arc::new(Radix2DitParallel::<F>::default()),
+            Arc::new(Radix2DitParallel::<EF>::default()),
+            cfg.clone(),
+        );
+        let check = |p: &StackedWhirProof<F, EF, Mmcs>| {
+            verify_zk_whir_rounds::<Ch, Mmcs>(
+                $make(),
+                cfg.clone(),
+                LSH as u32,
+                &[inst.prep.stacked_data.commitment.clone(), inst.main.stacked_data.commitment.clone()],
+                &[3 << LSH, 2 << LSH],
+                &inst.point,
+                p,
+                &shard_claims(&inst),
+                jagged(&inst),
+                &mut Ch::new(),
+            )
+        };
+        assert_eq!(check(&proof), Ok(()));
+        assert_eq!(proof.whir_proof.folding_pow.last().unwrap().0, F::ZERO);
+        let mut bad = proof.clone();
+        bad.whir_proof.folding_pow.last_mut().unwrap().0 = F::ONE;
+        assert!(check(&bad).is_err(), "a nonzero witness at zero bits");
+    }
+
     /// Sets the hooks and the fixed randomness for one scope; restores both.
     struct Scoped;
     impl Scoped {
@@ -2207,6 +2263,14 @@ mod structure_tests {
         assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");
         assert!(raw.floor() + pow as f64 >= params.component_target_bits, "{raw} + {pow}");
         assert!(raw.floor() + (pow - 1) as f64 <= params.component_target_bits, "one bit fewer fails");
+        // With the exact low-bit credit (22.99433 for 23 bits): margin 0.49.
+        let credit = terminal_mix_credit(&cfg, 21);
+        assert!(credit >= params.component_target_bits, "{credit}");
+        assert!(credit - params.component_target_bits < 1.0, "{credit}");
+        // A shorter grind fails the resolver's assertion.
+        let mut weak = cfg.clone();
+        weak.final_pow_bits = 20;
+        assert!(terminal_mix_credit(&weak, 21) < params.component_target_bits);
     }
 }
 
