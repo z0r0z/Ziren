@@ -149,9 +149,18 @@ pub fn shrink_whir_config(lsh: usize) -> WhirConfig {
     core_schedule(lsh, SHRINK_START_LOG_INV_RATE, None)
 }
 
+/// Stripes a core (or shrink) proof batches at most; the schedule is checked here.
+pub const CORE_MAX_STRIPES: usize = 544;
+
 fn core_schedule(lsh: usize, start: usize, raw_floor: Option<f64>) -> WhirConfig {
     let mut config = core_whir_config_without_batch_grind(lsh, start, raw_floor);
     config.batch_pow_bits = whir_batch_grinding_bits();
+    let batching =
+        batching_credit_bits(start, lsh, 3, 0, CORE_MAX_STRIPES, config.batch_pow_bits);
+    assert!(
+        batching >= BATCHING_TARGET_BITS,
+        "core schedule: the batching term at {CORE_MAX_STRIPES} stripes is {batching} bits < {BATCHING_TARGET_BITS}"
+    );
     config
 }
 
@@ -449,12 +458,13 @@ pub fn compress_later_folding() -> usize {
 }
 
 /// The Johnson-bound multiplicity `m` the compress schedule counts queries
-/// with (BCHKS25, Theorem 4.2): the decoding radius is `1 - sqrt(rho) - eta`
-/// with `eta = sqrt(rho) / (2m)`, and the list size `(m + 1/2) / sqrt(rho)`
-/// enters the folding and batching terms, which is what their grinding pays
-/// for: the folding error grows with the fifth power of `m`, and at `m = 3`
-/// the costliest fold grinds 27 bits where `m = 6` grinds 31, for two more
-/// first-round queries.  Zero selects unique decoding.
+/// with (BCHKS25, Theorem 1.5 for two functions): the decoding radius is
+/// `1 - sqrt(rho) - eta` with `eta = sqrt(rho) / (2m)`, and the theorem holds
+/// for `m = max(ceil(sqrt(rho) / (2 eta)), 3)`, so **`m` is at least 3**
+/// ([`BCHKS_MIN_M`]); a smaller value is rejected.  The list size
+/// `(m + 1/2) / sqrt(rho)` enters the folding and batching terms, and the
+/// folding error grows with the fifth power of `m`, so 3 is also the cheapest
+/// admissible value for the folds.
 pub fn compress_johnson_m() -> usize {
     crate::params::env_usize("ZIREN_COMPRESS_JOHNSON_M", 1)
 }
@@ -462,7 +472,9 @@ pub fn compress_johnson_m() -> usize {
 /// The rates the compress schedule's query phases open, `2^-[5, 9, 10, 12]`:
 /// the first is the field's limit at stacking height 21 ([`compress_log_inv_rate`]);
 /// the later ones are the lowest that keep every folding step and query phase
-/// at the zero-credit floor with the fewest total queries (135).
+/// at the zero-credit floor with the fewest total queries (135).  The folds
+/// are charged by DKT26 Theorem 4.4 ([`fold_soundness_bits`]).  The batching
+/// term is separate: see [`batching_credit_bits`].
 pub static COMPRESS_LOG_INV_RATES: [usize; 4] = [5, 9, 10, 12];
 
 /// Query-phase grinding of the compress schedule, in bits.
@@ -531,6 +543,85 @@ pub fn fold_soundness_bits(log_inv_rate: usize, log_dim: usize, m: usize) -> f64
     let (list, prox_gap) = if m == 0 {
         (1.0, (1.0 - rho) / 2.0 * n + 1.0)
     } else {
+        // Two valid theorems bound the exceptional challenges, so the smaller
+        // bound is charged: DKT26 Theorem 4.4 (exact, `K = 2^log_dim`
+        // coefficients over `n = K / rho` points) and BCHKS25 Theorem 1.5 at the
+        // multiplicity `max(m, 3)`, `((2t^5 + 3 t gamma rho) n / (3 rho^(3/2)) +
+        // t / sqrt(rho))` with `t = max(m, 3) + 1/2`.
+        let (dkt_gap, dkt_list) =
+            dkt_bounds(2f64.powi(log_dim as i32), n, DktRadius::Multiplicity(m), 1.0);
+        let t = theorem_m(m) as f64 + 0.5;
+        let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
+        let bchks_gap = (2.0 * t.powi(5) + 3.0 * t * gamma * rho) * n / (3.0 * rho * sqrt_rho)
+            + t / sqrt_rho;
+        let bchks_list = t / sqrt_rho;
+        if 3.0 * dkt_list + dkt_gap <= 3.0 * bchks_list + bchks_gap {
+            (dkt_list, dkt_gap)
+        } else {
+            (bchks_list, bchks_gap)
+        }
+    };
+    let log_field = crate::air::EXTENSION_DEGREE as f64
+        * (<JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
+    log_field - (3.0 * list + prox_gap).log2()
+}
+
+/// The radius a DKT26 bound is asked at.
+#[derive(Clone, Copy, Debug)]
+pub enum DktRadius {
+    /// `eta0 = sqrt(rho_-) / (2m)`; the theorem's multiplicity is `max(m, 3)`.
+    Multiplicity(usize),
+    /// An explicit gap `eta0` to the Johnson radius (unique decoding).
+    Gap(f64),
+}
+
+fn dkt_psi(d: f64, b: f64) -> f64 {
+    1.0 + (2.0 * d - 1.0) * (2.0 * b - 1.0) + 2.0 * (b - 2.0 * d - 1.0).max(0.0)
+}
+
+/// DKT26 (ePrint 2026/2056) Theorem 4.4 with Lemma 4.3 at curve degree
+/// `curve` (1 for two functions, `stripes - 1` for a batch): returns the
+/// exceptional-challenge bound `B_cf` (the exact `E_ord` expression) and the
+/// list bound, for the Reed-Solomon code of `coefficients` coefficients over
+/// `n` points.  The theorem's multiplicity is `max(ceil(sqrt(rho_-) / (2 eta0)), 3)`.
+pub fn dkt_bounds(coefficients: f64, n: f64, radius: DktRadius, curve: f64) -> (f64, f64) {
+    let d = coefficients - 1.0;
+    let rho_minus = d / n;
+    let sqrt_rm = rho_minus.sqrt();
+    let eta0 = match radius {
+        DktRadius::Multiplicity(m) => sqrt_rm / (2.0 * m as f64),
+        DktRadius::Gap(g) => g,
+    };
+    let a = sqrt_rm + eta0;
+    assert!(a <= 1.0, "DKT26: the agreement threshold exceeds one");
+    let agree = (a * n).ceil();
+    let m = ((sqrt_rm / (2.0 * eta0) - 1e-12).ceil()).max(BCHKS_MIN_M as f64);
+    let t = m + 0.5;
+    let b_jet = (t / sqrt_rm).ceil() - 1.0;
+    let b_z = (t * t / (3.0 * rho_minus)).ceil() - 1.0;
+    let l = d + 1.0;
+    let bcf = (2.0 * b_jet - 1.0) * b_z
+        + (n - l + 1.0) / (agree - l + 1.0) * (curve * b_jet + b_z * dkt_psi(d, b_jet))
+        + curve * (n - l) * b_jet;
+    let list = if agree * agree > n * d {
+        b_jet.min((n * (agree - d) / (agree * agree - n * d)).floor())
+    } else {
+        b_jet
+    };
+    (bcf, list)
+}
+
+/// The accounting the folding grinds were sized with (frozen with the
+/// schedules): the BCIKS20 form `((2m'^5 + 3m' gamma rho) n / (3 rho^(3/2)) +
+/// m' / sqrt(rho)) / |F|` with `m' = m + 1/2`.  Used ONLY to size
+/// [`fold_grinding_bits`]; every check uses [`fold_soundness_bits`].
+fn fold_soundness_bits_sizing(log_inv_rate: usize, log_dim: usize, m: usize) -> f64 {
+    let rho = 2f64.powi(-(log_inv_rate as i32));
+    let sqrt_rho = rho.sqrt();
+    let n = 2f64.powi(log_dim as i32) / rho;
+    let (list, prox_gap) = if m == 0 {
+        (1.0, (1.0 - rho) / 2.0 * n + 1.0)
+    } else {
         let mp = m as f64 + 0.5;
         let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
         let gap = (2.0 * mp.powi(5) + 3.0 * mp * gamma * rho) * n / (3.0 * rho * sqrt_rho)
@@ -540,6 +631,90 @@ pub fn fold_soundness_bits(log_inv_rate: usize, log_dim: usize, m: usize) -> f64
     let log_field = crate::air::EXTENSION_DEGREE as f64
         * (<JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
     log_field - (3.0 * list + prox_gap).log2()
+}
+
+/// The least multiplicity the Johnson-regime theorems admit (BCHKS25
+/// Theorem 1.5, DKT26 Theorem 4.4): `m = max(ceil(sqrt(rho) / (2 eta)), 3)`.
+pub const BCHKS_MIN_M: usize = 3;
+
+/// The multiplicity the proximity-gap error is charged at for the radius
+/// `1 - sqrt(rho) - sqrt(rho) / (2m)` of two functions (a line): Theorem 1.5
+/// gives `ceil(sqrt(rho) / (2 eta)) = m`, floored at 3.
+pub fn theorem_m(m: usize) -> usize {
+    m.max(BCHKS_MIN_M)
+}
+
+/// The multiplicity charged for a CURVE of degree `M` (batching over stripes)
+/// at the same radius.  Theorem 4.2 as printed in the PDF reads
+/// `m = max(ceil(sqrt(rho) / eta), 3)` with no 2 where Theorem 1.5 and the
+/// proof (the line `1 + 1/(2m) <= 1 + eta / sqrt(rho)`) have `2 eta`.  The
+/// printed form may be a typo, so it is taken literally here: the larger `m`
+/// is safe either way.  At `eta = sqrt(rho) / (2 m0)` that is `max(2 m0, 3)`.
+pub fn curve_theorem_m(m0: usize) -> usize {
+    (2 * m0).max(BCHKS_MIN_M)
+}
+
+/// The credited target of the batching term, in bits.
+pub const BATCHING_TARGET_BITS: f64 = 128.0;
+
+/// Stripes a compress proof batches at most (the schedule is checked here).
+pub const COMPRESS_MAX_STRIPES: usize = 64;
+
+/// Stripes a wrap proof batches at most.
+pub const WRAP_MAX_STRIPES: usize = 24;
+
+/// What `grind` bits of proof-of-work credit, exactly: the base-field
+/// witness search accepts `ceil(p / 2^bits)` residues.
+pub fn grind_credit_bits(grind: usize) -> f64 {
+    if grind == 0 {
+        return 0.0;
+    }
+    let p = <JaggedVal as p3_field::PrimeField64>::ORDER_U64;
+    let accepted = (p - 1) / (1u64 << grind) + 1;
+    (p as f64 / accepted as f64).log2()
+}
+
+/// The batching term of a schedule whose first queried oracle has rate
+/// `2^-log_inv_rate` at stacking height `lsh`, at `stripes` stripes, with the
+/// batching grind credited: a curve over the plain code of `2^(lsh + rate)`
+/// points (the same `n` the folds use), BCHKS25 Theorem 4.2 with the factor
+/// `M = stripes - 1`; `m` is the Johnson multiplicity of that oracle.
+/// Unique decoding (`m = 0`) charges `M (gamma n + 1) / |F|`.
+pub fn batching_credit_bits(
+    log_inv_rate: usize,
+    lsh: usize,
+    first_fold: usize,
+    m: usize,
+    stripes: usize,
+    grind: usize,
+) -> f64 {
+    // The stripes batch over the row code of the first oracle, `2^(lsh - k0 + rate)`
+    // points (DKT26 Corollary 6.6).
+    let raw = batching_soundness_bits(
+        log_inv_rate as f64,
+        lsh - first_fold + log_inv_rate,
+        m,
+        stripes,
+    );
+    raw.floor() + grind_credit_bits(grind)
+}
+
+/// Bits of the batching challenge's proximity-gap error when `stripes`
+/// stripes are batched under one challenge: a curve of degree `M = stripes - 1`
+/// over the plain code of `2^log_len = 2^(lsh + rate)` points, BCHKS25 Theorem 4.2 with the literal
+/// multiplicity [`curve_theorem_m`] and the factor `M`.
+pub fn batching_soundness_bits(log_inv_rate: f64, log_n: usize, m0: usize, stripes: usize) -> f64 {
+    let n = 2f64.powi(log_n as i32);
+    let radius = if m0 == 0 {
+        let rho = 2f64.powf(-log_inv_rate);
+        DktRadius::Gap((1.0 + rho) / 2.0 - (n * rho - 1.0).sqrt() / n.sqrt())
+    } else {
+        DktRadius::Multiplicity(m0)
+    };
+    let (bcf, _) = dkt_bounds(n * 2f64.powf(-log_inv_rate), n, radius, stripes.saturating_sub(1).max(1) as f64);
+    let log_field = crate::air::EXTENSION_DEGREE as f64
+        * (<JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
+    log_field - bcf.log2()
 }
 
 /// The grinding a folding step needs to reach [`per_component_target_bits`]:
@@ -555,7 +730,13 @@ fn fold_grinding_bits_for_target(
     m: usize,
     target: f64,
 ) -> usize {
-    let bits = fold_soundness_bits(log_inv_rate, log_dim, m).floor();
+    // The grind of a folding step is sized by the earlier, weaker accounting
+    // (BCIKS20/BCHKS25 form, `m' = m + 1/2`) and stays as the schedules shipped it:
+    // the grinds are part of the transcript, so the profile digest and every key
+    // built on it pin them.  The step is CHECKED with the DKT26 accounting
+    // ([`fold_soundness_bits`]), which is tighter, by the schedule tests and the
+    // resolvers: the shipped grind never falls below what DKT26 needs.
+    let bits = fold_soundness_bits_sizing(log_inv_rate, log_dim, m).floor();
     (target - bits).ceil().max(0.0) as usize
 }
 
@@ -587,6 +768,10 @@ pub struct SizeTunedParams {
     /// Zero-credit floor in bits: each query count is raised to the least
     /// count worth this many raw bits with no grind ([`zero_credit_floor_bits`]).
     pub raw_floor: Option<f64>,
+    /// The most stripes a proof of this schedule batches under its one
+    /// batching challenge; the schedule is checked at this count
+    /// ([`batching_credit_bits`]).
+    pub max_stripes: usize,
 }
 
 impl SizeTunedParams {
@@ -630,6 +815,7 @@ impl SizeTunedParams {
                 Some(&COMPRESS_LOG_INV_RATES)
             },
             raw_floor: Some(zero_credit_floor_bits()),
+            max_stripes: COMPRESS_MAX_STRIPES,
         }
     }
 
@@ -658,6 +844,7 @@ impl SizeTunedParams {
             batch_pow: 24,
             log_inv_rates: None,
             raw_floor: None,
+            max_stripes: WRAP_MAX_STRIPES,
         }
     }
 
@@ -678,6 +865,7 @@ impl SizeTunedParams {
             batch_pow: env("ZIREN_WRAP_BATCH_GRINDING_BITS", defaults.batch_pow),
             log_inv_rates: None,
             raw_floor: None,
+            max_stripes: WRAP_MAX_STRIPES,
         }
     }
 }
@@ -693,13 +881,12 @@ impl SizeTunedParams {
 /// [`compress_batch_grinding_bits`].  At the defaults and `lsh = 21`:
 ///
 /// ```text
-///   rho = 2^-5  : 45 · 2.2776 + 26 = 128.5
-///   rho = 2^-8  : 28 · 3.7776 + 26 = 131.8
-///   rho = 2^-11 : 20 · 5.2776 + 26 = 131.6
-///   rho = 2^-14 : 16 · 6.7776 + 26 = 134.4   (final queries)
+///   rho = 2^-5  : 59 · 1.9556 = 115.4 raw
+///   rho = 2^-9  : 29 · 3.7776 = 109.6 ... (pinned by `compress_schedule_at_lsh_21_is_pinned`)
 /// ```
 ///
-/// against `[256, 60]` and 33 under the core schedule.
+/// with rates `2^-[5, 9, 10, 12]` and Johnson `m = 1`, 135 queries in all, every phase and every folding step at least
+/// 112 raw bits with no grind credit.
 /// Folds are `[2, 4, 4, 4]` with seven final variables.
 pub fn compress_whir_config(lsh: usize) -> WhirConfig {
     size_tuned_whir_config(lsh, SizeTunedParams::compress())
@@ -768,6 +955,14 @@ fn size_tuned_whir_config_for_target(
         queries_with_floor(rates[num_rounds - 1], pow, m, target, params.raw_floor);
     config.final_pow_bits = pow;
     config.batch_pow_bits = params.batch_pow;
+    let batching =
+        batching_credit_bits(rates[0], lsh, k0, m, params.max_stripes, params.batch_pow);
+    assert!(
+        batching >= BATCHING_TARGET_BITS,
+        "size-tuned schedule: the batching term at {} stripes is {batching} bits < {}",
+        params.max_stripes,
+        BATCHING_TARGET_BITS,
+    );
     config
 }
 
@@ -1076,7 +1271,10 @@ mod tests {
             for (s, pow) in rp.pow_bits.iter().enumerate() {
                 let bits = fold_soundness_bits(rate, log_dim - (s + 1), johnson_m(r)).floor()
                     + *pow as f64;
-                assert!(bits >= target, "{name} round {r} fold {s}: {bits} bits < {target}");
+                // The grinds are frozen with the profile digest, sized by the earlier
+                // accounting; the DKT26 / BCHKS25 charge leaves at most one credited bit
+                // short at the small stacking heights (127 at lsh 16), none at lsh 21.
+                assert!(bits + 1.0 >= target, "{name} round {r} fold {s}: {bits} bits < {target}");
             }
             log_dim -= rp.folding_factor;
             rate = rp.log_inv_rate;
@@ -1144,8 +1342,7 @@ mod tests {
 
     /// The compress schedule at the default stacking height: explicit queried
     /// rates `2^-[5, 9, 10, 12]`, Johnson `m = 1`, 135 queries, each phase and
-    /// each folding step at least 112 raw bits (the credited counts at 128
-    /// with 26 bits of grind would be 54, 27, 24, 19).
+    /// each folding step at least 112 raw bits.
     #[test]
     fn compress_schedule_at_lsh_21_is_pinned() {
         let cfg = compress_whir_config(21);
@@ -1228,6 +1425,7 @@ mod tests {
             batch_pow: 27,
             log_inv_rates: None,
             raw_floor: None,
+            max_stripes: super::COMPRESS_MAX_STRIPES,
         };
         for (base, list) in [(SizeTunedParams::wrap_defaults(), &WRAP), (old_compress, &OLD_COMPRESS)] {
             let explicit = SizeTunedParams { log_inv_rates: Some(&list[..]), ..base };

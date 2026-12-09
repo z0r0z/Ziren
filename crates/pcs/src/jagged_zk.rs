@@ -295,6 +295,12 @@ pub fn zk_whir_capture_take() -> Option<alloc::boxed::Box<dyn core::any::Any>> {
 /// Stage dumps for the EVM verifier's differential tests: `ZK_STAGES=<dir>` writes one JSON file per stage
 /// (extension elements as five canonical base coordinates). Off unless the variable is set.
 pub fn zk_stage_dump(name: &str, body: alloc::string::String) {
+    #[cfg(not(any(test, feature = "zk-test-hooks")))]
+    {
+        let _ = (name, body);
+        return;
+    }
+    #[cfg(any(test, feature = "zk-test-hooks"))]
     if let Some(dir) = std::env::var_os("ZK_STAGES") {
         let _ = std::fs::write(std::path::Path::new(&dir).join(alloc::format!("{name}.json")), body);
     }

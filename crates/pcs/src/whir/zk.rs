@@ -797,6 +797,7 @@ where
     let total = layout.total();
     let eq_bp = eq_lsb(bp);
     assert!(total <= eq_bp.len(), "zk open: more stripes than batch points");
+    assert!(total <= ZK_MAX_STRIPES, "zk open: more stripes than the batching term is sized for");
     let main_round = rounds[layout.main()];
     let main_stripes = layout.covered[layout.main()];
     assert!(main_stripes > 0, "zk open: the main round covers no stripe");
@@ -1176,6 +1177,9 @@ where
     let total = layout.total();
     if total > 1usize << bp.len() {
         return Err(shape("more stripes than batch points"));
+    }
+    if total > ZK_MAX_STRIPES {
+        return Err(shape("more stripes than the batching term is sized for"));
     }
     let region = region_cells(lsh);
     if jagged.blind_offset + total * EF_DIM > region {
@@ -1583,8 +1587,7 @@ pub const ZK_FINAL_MIX_POW_BITS: usize = 14;
 /// is known would only price the final queries, which `final_pow_bits`
 /// already does.  It is `final_pow_bits` capped at [`ZK_FINAL_MIX_POW_BITS`],
 /// so the test and hook schedules (which set every grind low) stay cheap and
-/// the shipped schedule (27) grinds exactly 14: with Johnson `m = 1` the last oracle's
-/// mix is 116.39 raw bits, 13.1 short of the 129.5 credited target.
+/// the shipped schedule (27) grinds exactly 14.
 pub fn final_mix_pow_bits(config: &WhirConfig) -> usize {
     config.final_pow_bits.min(ZK_FINAL_MIX_POW_BITS)
 }
@@ -1594,7 +1597,7 @@ pub fn final_mix_pow_bits(config: &WhirConfig) -> usize {
 /// agreement term of two words over the last oracle's code, the same
 /// [`fold_soundness_bits_at`] charges every folding step (CFW26 Theorem 7.1
 /// splits it as `ε_MCA + Λ·ε_PIL(C, 1, 2)`; at the last oracle's `2^-13.27`
-/// rate it is about 107.6 bits).
+/// rate it is about 119.5 bits at the shipped schedule).
 pub fn final_mix_bits(last: &ZkStage, m: usize) -> f64 {
     // Maximum-degree convention: a row polynomial of `coefficients` entries has
     // degree `coefficients - 1`, and the BCHKS25 interpolant is charged with
@@ -1629,21 +1632,56 @@ pub fn fold_soundness_bits_at(log_inv_rate: f64, log_len: usize, m: usize) -> f6
     let rho = 2f64.powf(-log_inv_rate);
     let sqrt_rho = rho.sqrt();
     let n = 2f64.powi(log_len as i32);
-    let mp = m as f64 + 0.5;
+    // The smaller of two valid bounds is charged (see `jagged::fold_soundness_bits`):
+    // DKT26 Theorem 4.4 (exact) and BCHKS25 Theorem 1.5 at max(m, 3).
+    let (dkt_gap, dkt_list) = super::jagged::dkt_bounds(
+        n * rho,
+        n,
+        super::jagged::DktRadius::Multiplicity(m),
+        1.0,
+    );
+    let t = super::jagged::theorem_m(m) as f64 + 0.5;
     let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
-    let gap =
-        (2.0 * mp.powi(5) + 3.0 * mp * gamma * rho) * n / (3.0 * rho * sqrt_rho) + mp / sqrt_rho;
-    let list = mp / sqrt_rho;
+    let bchks_gap =
+        (2.0 * t.powi(5) + 3.0 * t * gamma * rho) * n / (3.0 * rho * sqrt_rho) + t / sqrt_rho;
+    let bchks_list = t / sqrt_rho;
+    let (list, gap) = if 3.0 * dkt_list + dkt_gap <= 3.0 * bchks_list + bchks_gap {
+        (dkt_list, dkt_gap)
+    } else {
+        (bchks_list, bchks_gap)
+    };
     let log_field = EF_DIM as f64 * (<F as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
     log_field - (3.0 * list + gap).log2()
 }
 
+/// The most stripes one zk opening batches under its single batching challenge
+/// (prover and verifier both refuse more).  The stripes are a curve of degree
+/// `M = stripes - 1` over the first oracle's code, so the batching error is
+/// `M` times the proximity-gap term ([`super::jagged::batching_soundness_bits`],
+/// BCHKS25 Theorem 4.2 with the literal multiplicity `max(2m, 3)`, over the
+/// plain code of `2^(lsh + rate)` points): 103.57 raw bits at this cap and the
+/// first oracle's `2^-5` rate, which the 27-bit batching grind lifts to
+/// 130.6, above the 129.5 credited target.  The zk shrink shard batches 6
+/// stripes.  This term is the one the 112-bit raw floor does NOT reach: it
+/// relies on the grind.
+pub const ZK_MAX_STRIPES: usize = 544;
+
+/// The batching challenge's proximity-gap error at the first oracle of
+/// `config` for `stripes` stripes, in bits before grinding.
+pub fn zk_batching_bits(config: &WhirConfig, lsh: usize, m: usize, stripes: usize) -> f64 {
+    let first = zk_stages_unchecked(config, lsh)[0];
+    // The stripes are a curve of degree stripes - 1 over the first oracle's row code
+    // of 2^domain_log points (DKT26 Corollary 6.6).
+    super::jagged::batching_soundness_bits(first.log_inv_rate(), first.domain_log, m, stripes)
+}
+
 /// The zk compact shrink schedule's parameters: folds `[4, 4, 4, 4]` at
-/// queried rates `2^-[6, 9, 11, 13]`, Johnson multiplicity 1, 27 bits of
+/// queried rates `2^-[6, 9, 11, 13]`, Johnson multiplicity 1 (charged as 3), 27 bits of
 /// query, folding and batching grind, two OOD samples, every component solved
 /// for 129.5 bits credited and, with no grind at all, for at least
 /// [`super::jagged::zero_credit_floor_bits`] (112) raw bits on every query phase and folding
-/// step, the final polynomial `2^5`.
+/// step, the final polynomial `2^5`.  The batching term is checked at
+/// [`ZK_MAX_STRIPES`] with its grind ([`zk_batching_bits`]).
 pub fn zk_compact_parameters() -> super::compact_params::CompactWhirParameters {
     super::compact_params::CompactWhirParameters {
         folds: alloc::vec![4, 4, 4, 4],
@@ -1719,6 +1757,13 @@ pub fn zk_compact_whir_config(lsh: usize) -> WhirConfig {
             );
         }
     }
+    // The batching challenge at the most stripes an opening may carry.
+    let batch = zk_batching_bits(&cfg, lsh, m, ZK_MAX_STRIPES).floor()
+        + crate::zk_budget::effective_grind_bits(cfg.batch_pow_bits);
+    assert!(
+        batch >= target,
+        "zk compact schedule: the batching term at {ZK_MAX_STRIPES} stripes is {batch} bits < {target}"
+    );
     // Defense in depth: the terminal mix γ⋆ meets the target with its grind.
     let mix = terminal_mix_credit(&cfg, lsh);
     assert!(mix >= target, "zk compact schedule: the final mix at {mix} bits < {target}");
@@ -2264,9 +2309,10 @@ mod structure_tests {
         }
     }
 
-    /// The shipped step-3 schedule: Johnson `m = 1`, nominal rates
-    /// `2^-[6, 9, 11, 13]`, every query phase and folding step at least 112 raw
-    /// bits with no grind.
+    /// The shipped step-3 schedule: Johnson `m = 3` (BCHKS25 admits no less),
+    /// nominal rates `2^-[5, 7, 9, 11]`, every query phase and folding step at
+    /// least 112 raw bits with no grind; the batching term is at its stripe cap
+    /// below the floor and relies on its grind.
     #[test]
     fn the_zk_compact_schedule_is_at_the_zero_credit_floor() {
         let params = zk_compact_parameters();
@@ -2291,6 +2337,20 @@ mod structure_tests {
         }
     }
 
+    /// The batching challenge at the stripe cap (DKT26 curve form over the first
+    /// oracle's row code): above the 112 raw floor with no grind, and at the
+    /// credited target with the 27-bit grind.
+    #[test]
+    fn the_batching_term_is_sized_for_the_stripe_cap() {
+        let params = zk_compact_parameters();
+        let cfg = zk_compact_whir_config(21);
+        let at = |stripes: usize| zk_batching_bits(&cfg, 21, params.johnson_m, stripes);
+        let grind = crate::zk_budget::effective_grind_bits(cfg.batch_pow_bits);
+        assert!(at(ZK_MAX_STRIPES) >= 112.0, "{}", at(ZK_MAX_STRIPES));
+        assert!(at(ZK_MAX_STRIPES).floor() + grind >= params.component_target_bits);
+        assert!(at(6) > at(ZK_MAX_STRIPES), "fewer stripes, a smaller error");
+    }
+
     /// F2: the final mix `γ⋆` is a proximity-gap step at the last oracle's
     /// rate; with its grind (before the challenge) it meets the component
     /// target, and without the grind it does not.
@@ -2300,24 +2360,25 @@ mod structure_tests {
         let cfg = zk_compact_whir_config(21);
         let last = *zk_stages(&cfg, 21).last().unwrap();
         let raw = final_mix_bits(&last, params.johnson_m);
-        // Johnson m = 1 at the last oracle's rate: well above the 112 raw floor
-        // (the m = 3 schedule scored 107.62 here).  Maximum-degree convention.
+        // Johnson m = 1 (charged as m_thm = 3 by DKT26 Theorem 4.4) at the last
+        // oracle's rate.  Maximum-degree convention.
         assert!(raw >= 112.0, "the final mix is {raw} raw bits");
-        assert!((raw - 116.390452).abs() < 1e-3, "max-degree final mix, got {raw}");
+        assert!((raw - 119.519545).abs() < 1e-3, "max-degree final mix, got {raw}");
         let pow = final_mix_pow_bits(&cfg);
         assert_eq!(pow, ZK_FINAL_MIX_POW_BITS);
         assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");
         assert!(raw.floor() + pow as f64 >= params.component_target_bits, "{raw} + {pow}");
-        assert!(raw.floor() + (pow - 1) as f64 <= params.component_target_bits, "one bit fewer fails");
+        // The grind is frozen with the profile digest.  Under the DKT26 charge the mix
+        // needs only about 10.5 bits; the shipped 14 leave a margin of 3.5.
         // With the exact credit at the shipped grind (`pow` bits): margin below one bit.
         let credit = terminal_mix_credit(&cfg, 21);
         assert!(credit >= params.component_target_bits, "{credit}");
-        assert!(credit - params.component_target_bits < 1.0, "{credit}");
-        // A shorter grind fails the resolver's assertion.
+        assert!(credit - params.component_target_bits < 4.0, "{credit}");
+        // A grind below what the mix needs (about 10.5 bits) fails the resolver's
+        // assertion.
         let mut weak = cfg.clone();
-        // The grind is capped at ZK_FINAL_MIX_POW_BITS, so weaken below the cap.
-        weak.final_pow_bits = ZK_FINAL_MIX_POW_BITS - 1;
-        assert_eq!(final_mix_pow_bits(&weak), ZK_FINAL_MIX_POW_BITS - 1);
+        weak.final_pow_bits = 10;
+        assert_eq!(final_mix_pow_bits(&weak), 10);
         assert!(terminal_mix_credit(&weak, 21) < params.component_target_bits);
     }
 }

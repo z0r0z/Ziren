@@ -151,6 +151,10 @@ pub struct ZkBudget {
     /// The final mix `γ⋆` of the last stage: its proximity-gap term with the
     /// grind before the challenge included.
     pub final_mix_bits: f64,
+    /// The batching challenge over this opening's `stripes` stripes, a curve of
+    /// degree `stripes - 1`: BCHKS25 Theorem 4.2 with the factor `M`, at the
+    /// first oracle's code, with the batching grind included.
+    pub batch_bits: f64,
     pub target_bits: f64,
 }
 
@@ -224,6 +228,8 @@ impl ZkBudget {
             final_mix_bits: crate::whir::zk::final_mix_bits(stages.last().expect("a stage"), m)
                 .floor()
                 + effective_grind_bits(crate::whir::zk::final_mix_pow_bits(config)),
+            batch_bits: crate::whir::zk::zk_batching_bits(config, lsh, m, stripes).floor()
+                + effective_grind_bits(config.batch_pow_bits),
             target_bits: params.component_target_bits,
         }
     }
@@ -321,6 +327,14 @@ impl ZkBudget {
             self.final_mix_bits >= self.target_bits,
             alloc::format!("final mix gamma*: {:.2} bits", self.final_mix_bits),
         );
+        check(
+            self.batch_bits >= self.target_bits,
+            alloc::format!(
+                "batching over {} stripes: {:.2} bits",
+                self.stripes,
+                self.batch_bits
+            ),
+        );
         out
     }
 
@@ -364,6 +378,7 @@ impl fmt::Display for ZkBudget {
         writeln!(f, "column_coordinates = {}", self.column_coordinates)?;
         writeln!(f, "random_rows = {}", self.random_rows)?;
         writeln!(f, "final_mix_bits = {:.2}", self.final_mix_bits)?;
+        writeln!(f, "batch_bits = {:.2}   # {} stripes, one challenge, M = stripes - 1", self.batch_bits, self.stripes)?;
         writeln!(f, "target_bits = {}", self.target_bits)?;
         writeln!(f, "holds = {}", self.holds())
     }
@@ -487,6 +502,7 @@ mod tests {
         let layout = ZkCellLayout::for_shard(EF_DIM, 20, 1);
         let budget = ZkBudget::for_schedule(&config, lsh, &layout, 1, 1);
         assert!(budget.final_mix_bits >= budget.target_bits, "{budget}");
+        assert!(budget.batch_bits >= budget.target_bits, "{budget}");
         for st in &budget.stages {
             assert!(st.query_bits >= budget.target_bits, "{budget}");
             assert!(st.fold_bits >= budget.target_bits, "{budget}");

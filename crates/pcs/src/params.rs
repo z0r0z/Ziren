@@ -7,22 +7,47 @@
 //! override moves the digest rather than silently changing the transcript.
 //!
 //! The defaults are solved so that every component of the transcript reaches
-//! 128 bits, which is the level the deployment claims.  A lower setting is
-//! accepted, because experiments need one, and it is visible in the profile
-//! digest.
+//! the zero-credit floor.  The environment is read only in this crate's tests
+//! and in a `zk-test-hooks` build (which only builds with `ZKM_ZK_TEST_HOOKS=1`):
+//! a production build ignores every override, so no environment variable can
+//! move a schedule the profile digest does not carry.
 
 /// Read a `usize` parameter, falling back to `default` if unset or unparsable.
 pub fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    #[cfg(any(test, feature = "zk-test-hooks"))]
+    {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+    #[cfg(not(any(test, feature = "zk-test-hooks")))]
+    {
+        let _ = name;
+        default
+    }
 }
 
 /// [`env_usize`] for an optional parameter: `default` when unset or
 /// unparsable.
 pub fn env_opt_usize(name: &str, default: Option<usize>) -> Option<usize> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).or(default)
+    #[cfg(any(test, feature = "zk-test-hooks"))]
+    {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).or(default)
+    }
+    #[cfg(not(any(test, feature = "zk-test-hooks")))]
+    {
+        let _ = name;
+        default
+    }
 }
 
 /// Read an `f64` parameter, falling back to `default` if unset or unparsable.
 pub fn env_f64(name: &str, default: f64) -> f64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    #[cfg(any(test, feature = "zk-test-hooks"))]
+    {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+    #[cfg(not(any(test, feature = "zk-test-hooks")))]
+    {
+        let _ = name;
+        default
+    }
 }

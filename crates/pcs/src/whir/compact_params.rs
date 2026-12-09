@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::config::WhirConfig;
 use super::jagged::{bits_per_query_johnson, fold_soundness_bits, whir_config_for_fold_schedule};
 
+/// Stripes a compact shrink proof batches at most; the schedule is checked here.
+pub const COMPACT_MAX_STRIPES: usize = 544;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactWhirParameters {
@@ -38,6 +41,24 @@ impl Default for CompactWhirParameters {
 }
 
 impl CompactWhirParameters {
+    /// The batching term of these parameters at [`COMPACT_MAX_STRIPES`] stripes
+    /// with the batching grind credited (DKT26 curve form over the first oracle's
+    /// row code); an error if it falls below the batching target.
+    pub fn check_batching(&self, lsh: usize) -> Result<(), String> {
+        let batching = super::jagged::batching_credit_bits(
+            self.queried_log_inv_rates[0],
+            lsh,
+            self.folds[0],
+            self.johnson_m,
+            COMPACT_MAX_STRIPES,
+            self.batching_grinding_bits,
+        );
+        if batching < super::jagged::BATCHING_TARGET_BITS {
+            return Err(format!("the batching term is {batching} bits at {COMPACT_MAX_STRIPES} stripes"));
+        }
+        Ok(())
+    }
+
     /// Validate geometry, solve query counts for the target and check that the
     /// folding grind lifts every folding step to it. Batching and OOD sampling
     /// are not checked here (see the Solidity package parameter model).
@@ -119,7 +140,9 @@ impl CompactWhirParameters {
 /// commitment, opening, verification, key identity and export. Environment
 /// variables and submitted proofs cannot select its parameters.
 pub fn compact_whir_config(lsh: usize) -> WhirConfig {
-    CompactWhirParameters::default().resolve(lsh).expect("valid compact WHIR parameters")
+    let params = CompactWhirParameters::default();
+    params.check_batching(lsh).expect("compact batching term");
+    params.resolve(lsh).expect("valid compact WHIR parameters")
 }
 
 #[cfg(test)]
@@ -132,20 +155,24 @@ mod tests {
             folds: vec![2, 6, 6],
             queried_log_inv_rates: vec![3, 6, 9],
             johnson_m: 6,
+            // 107.5 raw bits is this fixture's weakest fold; with 28 bits of grind the
+            // target 145 of the shipped schedule is out of reach at these rates.
+            component_target_bits: 135.0,
             query_grinding_bits: 26,
             ..Default::default()
         };
         let cfg = p.resolve(21).unwrap();
-        assert_eq!(cfg.final_queries, 24);
+        assert_eq!(cfg.final_queries, 25);
         assert_eq!(
             cfg.round_parameters.iter().map(|r| r.num_queries).collect::<Vec<_>>(),
-            vec![74, 36, 24]
+            vec![79, 38, 25]
         );
     }
 
     #[test]
     fn default_is_schedule_q6() {
         let p = CompactWhirParameters::default();
+        p.check_batching(21).unwrap();
         let cfg = p.resolve(21).unwrap();
         assert_eq!(cfg.final_poly_log_degree, 4);
         assert_eq!(cfg.final_queries, 24);
