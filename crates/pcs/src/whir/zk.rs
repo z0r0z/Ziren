@@ -1595,7 +1595,12 @@ pub fn final_mix_pow_bits(config: &WhirConfig) -> usize {
 /// splits it as `ε_MCA + Λ·ε_PIL(C, 1, 2)`; at the last oracle's `2^-13.27`
 /// rate it is about 107.6 bits).
 pub fn final_mix_bits(last: &ZkStage, m: usize) -> f64 {
-    fold_soundness_bits_at(last.log_inv_rate(), last.domain_log, m)
+    // Maximum-degree convention: a row polynomial of `coefficients` entries has
+    // degree `coefficients - 1`, and the BCHKS25 interpolant is charged with
+    // that degree.  It is the smaller (conservative) score, 107.62 against
+    // 107.66 bits at the shipped last stage (followup.md 3.1).
+    let log_inv_rate = last.domain_log as f64 - ((last.coefficients() - 1) as f64).log2();
+    fold_soundness_bits_at(log_inv_rate, last.domain_log, m)
 }
 
 /// What one query is worth at the fractional rate `2^-log_inv_rate` under the
@@ -2199,6 +2204,8 @@ mod structure_tests {
         // The review's 107.583491 bits is the pre-F1 geometry; the extra pad
         // row of stage 3 moves the last oracle's rate a little.
         assert!((raw - 107.6).abs() < 0.2, "the final mix is about 107.6 bits, got {raw}");
+        // Maximum-degree convention (55 coefficients, degree 54): 107.623941.
+        assert!((raw - 107.623941).abs() < 1e-4, "max-degree final mix, got {raw}");
         let pow = final_mix_pow_bits(&cfg);
         assert_eq!(pow, ZK_FINAL_MIX_POW_BITS);
         assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");
