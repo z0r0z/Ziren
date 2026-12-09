@@ -797,6 +797,8 @@ mod tests {
             cfg.batch_pow_bits = 0;
             cfg.round_parameters[0].pow_bits[1] = 0;
             cfg.round_parameters[1].queries_pow_bits = 0;
+            // no final-query grind and no terminal-mix grind (the trailing `folding_pow` entry)
+            cfg.final_pow_bits = 0;
         }
         cfg
     }
@@ -1021,7 +1023,13 @@ mod tests {
         let host = host_zk_whir_to_recursive::<JaggedMmcs, [F; 8]>(&inst.proof);
         assert!(circuit(&inst, &host, false));
         // folding_pow[1] is round 0's second variable (0 bits); round 1's query pow is entry 4 + 3 + 1
-        for (what, k) in [("batch", usize::MAX), ("fold r0 v1", 1usize), ("query r1", 8usize)] {
+        let mix = inst.proof.whir_proof.folding_pow.len() - 1;
+        for (what, k) in [
+            ("batch", usize::MAX),
+            ("fold r0 v1", 1usize),
+            ("query r1", 8usize),
+            ("terminal mix (trailing entry)", mix),
+        ] {
             let mut bad = inst.proof.clone();
             if k == usize::MAX {
                 bad.batch_grinding_witness = F::ONE;
