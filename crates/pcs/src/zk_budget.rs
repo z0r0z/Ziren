@@ -47,7 +47,9 @@ const FOLD_MESSAGE_FREE: usize = 2;
 /// Degree of an unmasked LogUp-GKR layer sumcheck.
 const GKR_PLAIN_DEGREE: usize = 3;
 
-/// `⌊elements · log2 p⌋`: the entropy of that many uniform base cells.
+/// A conservative whole-bit lower estimate of `elements · log2 p`, the entropy of that many uniform base cells: it truncates a
+/// centibit count first, so it can fall one bit short of the exact floor (51 cells give 1579 where the exact floor is 1580) and never
+/// exceeds it.
 pub const fn floor_bits(elements: usize) -> usize {
     elements * BASE_FIELD_CENTIBITS / 100
 }
