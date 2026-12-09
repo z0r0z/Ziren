@@ -213,4 +213,33 @@ mod tests {
 
         run_test_recursion(builder.into_operations(), std::iter::empty());
     }
+
+    /// The in-circuit compression (permute + 8 feed-forward adds) equals the host
+    /// `constant_compress` on random pairs, proven through the recursion machine
+    /// (the Poseidon2 wide chip AIR and the base ALU add rows).
+    #[test]
+    fn test_compress_native_vs_circuit() {
+        use crate::hash::{FieldHasher, FieldHasherVariable};
+
+        let mut rng = StdRng::seed_from_u64(0xFEED_F0AD);
+        let mut builder = Builder::<InnerConfig>::default();
+        for _ in 0..24 {
+            let l: [F; DIGEST_SIZE] = std::array::from_fn(|_| F::from_u64(rng.gen::<u64>()));
+            let r: [F; DIGEST_SIZE] = std::array::from_fn(|_| F::from_u64(rng.gen::<u64>()));
+            let expected = <HV as FieldHasher<F>>::constant_compress([l, r]);
+            let lv: [Felt<_>; 8] = std::array::from_fn(|i| builder.constant(l[i]));
+            let rv: [Felt<_>; 8] = std::array::from_fn(|i| builder.constant(r[i]));
+            let out = <HV as FieldHasherVariable<C>>::compress(&mut builder, [lv, rv]);
+            for i in 0..DIGEST_SIZE {
+                builder.assert_felt_eq(out[i], expected[i]);
+            }
+            // And the old bare-permutation value must NOT be what the circuit computes.
+            let mut pre = [F::ZERO; 16];
+            pre[..8].copy_from_slice(&l);
+            pre[8..].copy_from_slice(&r);
+            let old = p3_symmetric::Permutation::permute(&zkm_pcs::inner_perm(), pre);
+            assert_ne!(&old[..8], &expected[..]);
+        }
+        run_test_recursion(builder.into_operations(), std::iter::empty());
+    }
 }
