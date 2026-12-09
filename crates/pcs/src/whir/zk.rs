@@ -78,9 +78,13 @@ use crate::whir::merkle::{LeafOpening, MerkleOpening};
 use crate::whir::mle::Mle;
 use crate::whir::monomial::map_to_pow_lsb;
 use crate::whir::proof::{ProofOfWork, WhirProof};
-use crate::whir::stacked::{eq_weighted_sum, lambda_combination, StackedWhirProof, StackedWhirProverData};
+use crate::whir::stacked::{
+    eq_weighted_sum, lambda_combination, StackedWhirProof, StackedWhirProverData,
+};
 use crate::whir::sumcheck::WhirFolder;
-use crate::zk_mask::{ef_cell_weights, mask_claim_weights, ZkCellClaim, JAGGED_MASK_DEGREE, ZK_MASK_CELLS};
+use crate::zk_mask::{
+    ef_cell_weights, mask_claim_weights, ZkCellClaim, JAGGED_MASK_DEGREE, ZK_MASK_CELLS,
+};
 
 type F = JaggedVal;
 type EF = JaggedChallenge;
@@ -197,6 +201,19 @@ fn ceil_log2(n: usize) -> usize {
 /// round `s − 1`'s fold.  A stage's queries are round `s`'s, the last stage's
 /// the final queries.
 pub fn zk_stages(config: &WhirConfig, lsh: usize) -> Vec<ZkStage> {
+    let stages = zk_stages_unchecked(config, lsh);
+    // The hiding budgets, enforced wherever a schedule is used: the prover,
+    // the verifier and the circuit all derive their stages here.
+    let violations = crate::zk_budget::ZkBudget::stage_violations(config, lsh);
+    assert!(
+        violations.is_empty(),
+        "zk opening: the schedule breaks a hiding budget: {violations:?}"
+    );
+    stages
+}
+
+/// [`zk_stages`] without the budget assertion (the budget itself reads it).
+pub(crate) fn zk_stages_unchecked(config: &WhirConfig, lsh: usize) -> Vec<ZkStage> {
     let n = config.round_parameters.len();
     assert!(n >= 2, "zk opening: the schedule commits no folded oracle");
     let mut stages: Vec<ZkStage> = Vec::with_capacity(n);
@@ -218,11 +235,15 @@ pub fn zk_stages(config: &WhirConfig, lsh: usize) -> Vec<ZkStage> {
             Some(prev) => {
                 let carried = prev.aux + prev.seeds;
                 let pad = config.round_parameters[s - 1].ood_samples.max(1);
-                (
-                    ZK_MASK_COORDS + (carried + pad).div_ceil(width),
-                    carried,
-                    config.round_parameters[s - 1].log_inv_rate,
-                )
+                let mut aux = ZK_MASK_COORDS + (carried + pad).div_ceil(width);
+                // ZK-OOD-SEEDS.md F1: an auxiliary block of `2^v` entries sums
+                // (under `eq`) to one, like the main block, so the OOD answer
+                // could not tell `(main + c, aux - c)` from `(main, aux)`.
+                // One more row of uniform pad breaks the power of two.
+                if (aux * width).is_power_of_two() {
+                    aux += 1;
+                }
+                (aux, carried, config.round_parameters[s - 1].log_inv_rate)
             }
         };
         let stage = ZkStage {
@@ -557,8 +578,10 @@ where
         #[cfg(any(test, feature = "zk-test-hooks"))]
         {
             crate::zk_test_hooks::override_region(&mut cells);
-            if crate::zk_test_hooks::whir_masks_off() {
+            if crate::zk_test_hooks::whir_family_off(crate::zk_test_hooks::WHIR_STAGE_MASKS) {
                 masks.iter_mut().for_each(|c| *c = F::ZERO);
+            }
+            if crate::zk_test_hooks::whir_family_off(crate::zk_test_hooks::WHIR_SEEDS) {
                 seeds.iter_mut().for_each(|c| *c = F::ZERO);
             }
         }
@@ -665,16 +688,23 @@ fn next_message(rng: &mut StdRng, stage: &ZkStage, next: &ZkStage, folded: &[EF]
     aux[carried + stage.aux..carried + next.carried].copy_from_slice(&folded[..stage.seeds]);
     let pad = next.aux_len() - carried - next.carried;
     aux[carried + next.carried..].copy_from_slice(&random_ef(rng, pad));
-    // Test-only: the stage's seeds, mask coordinates and pad off.
+    // Test-only: the stage's seeds, mask coordinates and pad off, by family.
     #[cfg(any(test, feature = "zk-test-hooks"))]
-    if crate::zk_test_hooks::whir_masks_off() {
-        msg[..next.main_offset()].iter_mut().for_each(|c| *c = EF::ZERO);
-        let aux = &mut msg[next.aux_offset()..];
-        for b in 0..w {
-            aux[b] = EF::ZERO;
-            aux[w + b] = EF::ZERO;
+    {
+        use crate::zk_test_hooks::{whir_family_off, WHIR_PADS, WHIR_SEEDS, WHIR_STAGE_MASKS};
+        if whir_family_off(WHIR_SEEDS) {
+            msg[..next.main_offset()].iter_mut().for_each(|c| *c = EF::ZERO);
         }
-        aux[carried + next.carried..].iter_mut().for_each(|c| *c = EF::ZERO);
+        let aux = &mut msg[next.aux_offset()..];
+        if whir_family_off(WHIR_STAGE_MASKS) {
+            for b in 0..w {
+                aux[b] = EF::ZERO;
+                aux[w + b] = EF::ZERO;
+            }
+        }
+        if whir_family_off(WHIR_PADS) {
+            aux[carried + next.carried..].iter_mut().for_each(|c| *c = EF::ZERO);
+        }
     }
     msg
 }
@@ -696,11 +726,17 @@ pub struct ZkJaggedInput {
 /// The cell claim the jagged identity leaves once the stripe values are
 /// blinded: weights `ρ_J·h(z*)` on the jagged mask and `−w(z*)·eq(bp, j)` on
 /// stripe `j`'s blind, value `claim_J − w(z*)·Σ_j eq(bp, j)·v_j`.
-fn jagged_claim_weights(jagged: &ZkJaggedInput, point: &[EF], eq_bp: &[EF], stripes: usize) -> Vec<(usize, EF)> {
+fn jagged_claim_weights(
+    jagged: &ZkJaggedInput,
+    point: &[EF],
+    eq_bp: &[EF],
+    stripes: usize,
+) -> Vec<(usize, EF)> {
     let mut weights =
         mask_claim_weights::<F, EF>(jagged.jagged_offset, JAGGED_MASK_DEGREE, point, jagged.rho);
     for (j, &e) in eq_bp.iter().enumerate().take(stripes) {
-        weights.extend(ef_cell_weights::<F, EF>(jagged.blind_offset + j * EF_DIM, -jagged.w_at_z * e));
+        weights
+            .extend(ef_cell_weights::<F, EF>(jagged.blind_offset + j * EF_DIM, -jagged.w_at_z * e));
     }
     weights
 }
@@ -925,6 +961,12 @@ where
             let mu_star = dot(&folded_weight, &mask_row);
             challenger.observe_algebra_element(mu_star);
             masks_sent.push(mu_star);
+            // The grind before γ⋆ (see `final_mix_pow_bits`): the last entry
+            // of `folding_pow`.
+            folding_pow.push(ProofOfWork(crate::whir::grind::accelerated_grind(
+                challenger,
+                final_mix_pow_bits(&config),
+            )));
             let gamma_star: EF = challenger.sample_algebra_element();
             disclosed = mask_row.iter().zip(&folded).map(|(&g, &f)| g + gamma_star * f).collect();
             for d in &disclosed {
@@ -955,7 +997,7 @@ where
         if s + 2 == n {
             mask_row = random_ef(&mut rng, next.coefficients());
             #[cfg(any(test, feature = "zk-test-hooks"))]
-            if crate::zk_test_hooks::whir_masks_off() {
+            if crate::zk_test_hooks::whir_family_off(crate::zk_test_hooks::WHIR_MASK_ROW) {
                 mask_row.iter_mut().for_each(|c| *c = EF::ZERO);
             }
             matrices.push(encode_ext(ef_dft.as_ref(), &mask_row, 1, next.domain_log));
@@ -1162,7 +1204,7 @@ where
         expect("round_sumcheck_polys", whir.round_sumcheck_polys.len(), non_final)?;
         expect("round_query_openings", whir.round_query_openings.len(), n)?;
         expect("final_sumcheck_polys", whir.final_sumcheck_polys.len(), folds[n - 1])?;
-        expect("folding_pow", whir.folding_pow.len(), folds.iter().sum::<usize>() + non_final)?;
+        expect("folding_pow", whir.folding_pow.len(), folds.iter().sum::<usize>() + non_final + 1)?;
         expect("final_poly", whir.final_poly.len(), stages[n - 1].coefficients())?;
     }
     let (sent, masks_sent) = match proof.batch_evaluations.as_slice() {
@@ -1177,7 +1219,11 @@ where
     let jagged_weights = jagged_claim_weights(&jagged, point, &eq_bp, total);
     let jagged_value = jagged.final_claim
         - jagged.w_at_z * eq_bp.iter().zip(sent.iter()).map(|(&e, &v)| e * v).sum::<EF>();
-    if !crate::whir::grind::check_witness_canonical(challenger, config.batch_pow_bits, proof.batch_grinding_witness) {
+    if !crate::whir::grind::check_witness_canonical(
+        challenger,
+        config.batch_pow_bits,
+        proof.batch_grinding_witness,
+    ) {
         return Err(WhirVerifierError::BatchPowMismatch);
     }
     let lambda: EF = challenger.sample_algebra_element();
@@ -1333,7 +1379,11 @@ where
             challenger.observe_algebra_element(c2);
             let pow = whir.folding_pow.get(pow_flat).ok_or_else(|| shape("folding pow"))?;
             pow_flat += 1;
-            if !crate::whir::grind::check_witness_canonical(challenger, round_cfg.pow_bits.get(var).copied().unwrap_or(0), pow.0) {
+            if !crate::whir::grind::check_witness_canonical(
+                challenger,
+                round_cfg.pow_bits.get(var).copied().unwrap_or(0),
+                pow.0,
+            ) {
                 return Err(WhirVerifierError::PowMismatch { round: s, var });
             }
             let r: EF = challenger.sample_algebra_element();
@@ -1367,7 +1417,11 @@ where
 
         let query_pow = whir.folding_pow.get(pow_flat).ok_or_else(|| shape("query pow"))?;
         pow_flat += 1;
-        if !crate::whir::grind::check_witness_canonical(challenger, round_cfg.queries_pow_bits, query_pow.0) {
+        if !crate::whir::grind::check_witness_canonical(
+            challenger,
+            round_cfg.queries_pow_bits,
+            query_pow.0,
+        ) {
             return Err(WhirVerifierError::PowMismatch { round: s, var: usize::MAX });
         }
         let domain_mask = (1usize << stage.domain_log) - 1;
@@ -1442,12 +1496,24 @@ where
     let last = stages[n - 1];
     let mu_star = masks_sent[n];
     challenger.observe_algebra_element(mu_star);
+    let mix_pow = whir.folding_pow.last().ok_or_else(|| shape("final mix pow"))?;
+    if !crate::whir::grind::check_witness_canonical(
+        challenger,
+        final_mix_pow_bits(&config),
+        mix_pow.0,
+    ) {
+        return Err(WhirVerifierError::PowMismatch { round: n, var: usize::MAX - 1 });
+    }
     let gamma_star: EF = challenger.sample_algebra_element();
     let disclosed = &whir.final_poly;
     for d in disclosed.iter() {
         challenger.observe_algebra_element(*d);
     }
-    if !crate::whir::grind::check_witness_canonical(challenger, config.final_pow_bits, whir.final_pow.0) {
+    if !crate::whir::grind::check_witness_canonical(
+        challenger,
+        config.final_pow_bits,
+        whir.final_pow.0,
+    ) {
         return Err(WhirVerifierError::PowMismatch { round: n, var: usize::MAX });
     }
     let final_openings =
@@ -1506,6 +1572,32 @@ where
     Ok(())
 }
 
+/// Most bits of grinding the final mix `γ⋆` is given: what the last oracle's
+/// proximity-gap term falls short of the component target by (see
+/// [`final_mix_bits`]), rounded up.
+pub const ZK_FINAL_MIX_POW_BITS: usize = 23;
+
+/// Bits ground after `µ⋆` is absorbed and before `γ⋆` is drawn.  The grind
+/// sits BEFORE the challenge it protects: an attempt at another `γ⋆` (another
+/// `µ⋆`, another earlier message) costs `2^bits` hashes.  A grind after `γ⋆`
+/// is known would only price the final queries, which `final_pow_bits`
+/// already does.  It is `final_pow_bits` capped at [`ZK_FINAL_MIX_POW_BITS`],
+/// so the test and hook schedules (which set every grind low) stay cheap and
+/// the shipped schedule (27) grinds exactly 23.
+pub fn final_mix_pow_bits(config: &WhirConfig) -> usize {
+    config.final_pow_bits.min(ZK_FINAL_MIX_POW_BITS)
+}
+
+/// The error of the final mix `D = g + γ⋆·fold(f_{n-1})` of the last stage
+/// `last`, in bits and before grinding: the proximity-gap/mutual-correlated-
+/// agreement term of two words over the last oracle's code, the same
+/// [`fold_soundness_bits_at`] charges every folding step (CFW26 Theorem 7.1
+/// splits it as `ε_MCA + Λ·ε_PIL(C, 1, 2)`; at the last oracle's `2^-13.27`
+/// rate it is about 107.6 bits).
+pub fn final_mix_bits(last: &ZkStage, m: usize) -> f64 {
+    fold_soundness_bits_at(last.log_inv_rate(), last.domain_log, m)
+}
+
 /// What one query is worth at the fractional rate `2^-log_inv_rate` under the
 /// Johnson bound with multiplicity `m`: `−log2(sqrt(ρ)·(1 + 1/(2m)))`.
 pub fn bits_per_query_johnson_at(log_inv_rate: f64, m: usize) -> f64 {
@@ -1521,8 +1613,8 @@ pub fn fold_soundness_bits_at(log_inv_rate: f64, log_len: usize, m: usize) -> f6
     let n = 2f64.powi(log_len as i32);
     let mp = m as f64 + 0.5;
     let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
-    let gap = (2.0 * mp.powi(5) + 3.0 * mp * gamma * rho) * n / (3.0 * rho * sqrt_rho)
-        + mp / sqrt_rho;
+    let gap =
+        (2.0 * mp.powi(5) + 3.0 * mp * gamma * rho) * n / (3.0 * rho * sqrt_rho) + mp / sqrt_rho;
     let list = mp / sqrt_rho;
     let log_field = EF_DIM as f64 * (<F as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
     log_field - (3.0 * list + gap).log2()
@@ -1772,6 +1864,7 @@ mod $name {
     /// round draws fresh seeds and masks on every commit.
     #[test]
     fn rounds_commit_the_hiding_rows() {
+        let _serial = crate::zk_test_hooks::serial();
         let (_, prep) = commit_round(&mut StdRng::seed_from_u64(1), 3, false);
         let (_, again) = commit_round(&mut StdRng::seed_from_u64(1), 3, false);
         assert_eq!(again.stacked_data.commitment, prep.stacked_data.commitment);
@@ -1785,6 +1878,7 @@ mod $name {
     /// the blinded stripe values and every cell claim are bound.
     #[test]
     fn zk_opening_round_trip_and_mutations() {
+        let _serial = crate::zk_test_hooks::serial();
         let inst = instance(7, false);
         let proof = open(&inst);
         let stages = zk_stages(&config(), LSH);
@@ -1847,6 +1941,7 @@ mod $name {
     /// opening still verifies and still binds every value.
     #[test]
     fn a_zero_last_stripe_coefficient_is_harmless() {
+        let _serial = crate::zk_test_hooks::serial();
         let inst = instance(13, true);
         assert_eq!(eq_lsb(&inst.point[LSH..])[4], EF::ZERO);
         let proof = open(&inst);
@@ -1863,6 +1958,7 @@ mod $name {
     /// verifier sees but the claims.
     #[test]
     fn zk_openings_are_randomised() {
+        let _serial = crate::zk_test_hooks::serial();
         let a = instance(11, false);
         let b = instance(11, false);
         assert_eq!(a.dense, b.dense);
@@ -1876,6 +1972,85 @@ mod $name {
         assert_ne!(pa.whir_proof.final_poly, pb.whir_proof.final_poly);
         assert_ne!(pa.whir_proof.round_ood_answers, pb.whir_proof.round_ood_answers);
         assert!(verify(&a, &pb).is_err(), "a proof binds its own commitment");
+    }
+
+    /// Sets the hooks and the fixed randomness for one scope; restores both.
+    struct Scoped;
+    impl Scoped {
+        fn new(seed: u64, off: u8) -> Self {
+            crate::zk_rng::set_seed(Some(seed));
+            crate::zk_test_hooks::set(crate::zk_test_hooks::Hooks {
+                whir_off: off,
+                // The mask region is the shard's, not one of the four
+                // families: held at zero so the families are isolated.
+                region_zero: true,
+                ..Default::default()
+            });
+            Scoped
+        }
+    }
+    impl Drop for Scoped {
+        fn drop(&mut self) {
+            crate::zk_test_hooks::clear();
+            crate::zk_rng::set_seed(None);
+        }
+    }
+
+    /// The opening of witness `cells_seed` under prover randomness `seed`
+    /// with the WHIR randomness families in `off` zeroed, and the proof's
+    /// verdict.
+    fn open_under(cells_seed: u64, seed: u64, off: u8) -> StackedWhirProof<F, EF, Mmcs> {
+        let _scope = Scoped::new(seed, off);
+        let inst = instance(cells_seed, false);
+        let proof = open(&inst);
+        assert_eq!(verify(&inst, &proof), Ok(()), "off {off:#06b}");
+        proof
+    }
+
+    /// ZK-OOD-SEEDS.md / the hiding review: each randomness family of the
+    /// opening (row seeds, stage masks, OOD pads, the base case's mask row)
+    /// is wired into the transcript and hides on its own.
+    ///
+    /// * zeroing a family changes the proof under the same prover randomness
+    ///   (it is consumed, not dead);
+    /// * with every family off the proof is a function of the witness alone:
+    ///   two randomness streams give one proof, and a second witness gives
+    ///   another, so a two-witness distinguisher succeeds;
+    /// * with exactly one family on, the OOD answers and the disclosed final
+    ///   vector are no longer a function of the witness: the distinguisher
+    ///   fails, so that family alone hides them.
+    #[test]
+    fn each_randomness_family_hides_on_its_own() {
+        use crate::zk_test_hooks::{WHIR_ALL, WHIR_MASK_ROW, WHIR_PADS, WHIR_SEEDS, WHIR_STAGE_MASKS};
+        let _serial = crate::zk_test_hooks::serial();
+        let key = |p: &StackedWhirProof<F, EF, Mmcs>| {
+            (p.whir_proof.round_ood_answers.clone(), p.whir_proof.final_poly.clone())
+        };
+        // Every family off: deterministic, and separates the witnesses.
+        let a1 = open_under(7, 1, WHIR_ALL);
+        let a2 = open_under(7, 2, WHIR_ALL);
+        let b = open_under(8, 1, WHIR_ALL);
+        assert!(key(&a1) == key(&a2), "all off: a function of the witness alone");
+        assert!(key(&a1) != key(&b), "all off: the distinguisher tells the witnesses apart");
+        let honest = open_under(7, 1, 0);
+        for (name, fam) in [
+            ("seeds", WHIR_SEEDS),
+            ("stage masks", WHIR_STAGE_MASKS),
+            ("ood pads", WHIR_PADS),
+            ("mask row", WHIR_MASK_ROW),
+        ] {
+            // The family is consumed.
+            let without = open_under(7, 1, fam);
+            assert!(key(&without) != key(&honest), "{name}: zeroing it changes nothing");
+            // The family alone hides.
+            let (x1, x2) = (open_under(7, 1, WHIR_ALL & !fam), open_under(7, 2, WHIR_ALL & !fam));
+            assert!(key(&x1) != key(&x2), "{name}: with only this family on the proof is a function of the witness");
+            assert!(key(&x1) != key(&a1), "{name}");
+        }
+        // The OOD answers in particular: the pad alone masks them.
+        let (p1, p2) = (open_under(7, 1, WHIR_ALL & !WHIR_PADS), open_under(7, 2, WHIR_ALL & !WHIR_PADS));
+        assert!(p1.whir_proof.round_ood_answers != p2.whir_proof.round_ood_answers, "pad masks the OOD answers");
+        assert!(a1.whir_proof.round_ood_answers == a2.whir_proof.round_ood_answers);
     }
 }
     };
@@ -1896,3 +2071,138 @@ zk_whir_tests!(
     crate::zk_p2::ZkPoseidon2Challenger,
     crate::jagged_pcs::jagged_mmcs
 );
+
+/// Structure tests of the shipped schedule: the stage geometry, the OOD
+/// answer's injectivity (ZK-OOD-SEEDS.md F1), the pad's rank and the final
+/// mix's budget (F2).
+#[cfg(test)]
+mod structure_tests {
+    use super::*;
+    use crate::whir::jagged::whir_config_for_fold_schedule;
+    use rand::SeedableRng;
+
+    fn test_config() -> WhirConfig {
+        let mut cfg = whir_config_for_fold_schedule(11, &[4, 3, 3], 1);
+        for rp in cfg.round_parameters.iter_mut() {
+            rp.num_queries = 5;
+            rp.ood_samples = 2;
+        }
+        cfg.final_queries = 5;
+        cfg
+    }
+
+    fn schedules() -> Vec<(&'static str, WhirConfig, usize)> {
+        alloc::vec![("test", test_config(), 11), ("zk_compact", zk_compact_whir_config(21), 21)]
+    }
+
+    fn rand_ef(rng: &mut StdRng) -> EF {
+        random_ef(rng, 1)[0]
+    }
+
+    /// ZK-OOD-SEEDS.md (S4): an OOD sample tells any two different (main,
+    /// aux) blocks apart.  A power-of-two `aux_len` made `(main + c·1,
+    /// aux − c·1)` indistinguishable from `(main, aux)` (F1, stage 3).
+    #[test]
+    fn every_ood_sample_separates_main_from_aux() {
+        let mut rng = StdRng::seed_from_u64(0x00d);
+        let mut blind = Vec::new();
+        for (name, cfg, lsh) in schedules() {
+            let stages = zk_stages(&cfg, lsh);
+            for s in 0..stages.len() - 1 {
+                if cfg.round_parameters[s].ood_samples == 0 {
+                    continue;
+                }
+                let next = stages[s + 1];
+                let pt: Vec<EF> = (0..next.main_vars()).map(|_| rand_ef(&mut rng)).collect();
+                let pt_aux: Vec<EF> = (0..next.aux_vars()).map(|_| rand_ef(&mut rng)).collect();
+                let on_main: EF = eq_lsb(&pt).iter().copied().sum();
+                let on_aux: EF = eq_lsb(&pt_aux)[..next.aux_len()].iter().copied().sum();
+                if on_main - on_aux == EF::ZERO {
+                    blind.push(alloc::format!("{name}: stage {}, aux_len {}", s + 1, next.aux_len()));
+                }
+            }
+        }
+        assert!(blind.is_empty(), "OOD answers blind to (main + c, aux − c): {blind:?}");
+    }
+
+    /// No folded stage of any shipped schedule has a power-of-two auxiliary
+    /// block (the input stage has no OOD answers, but is checked as well).
+    #[test]
+    fn no_stage_has_a_power_of_two_aux_block() {
+        for (name, cfg, lsh) in schedules() {
+            for (s, st) in zk_stages(&cfg, lsh).iter().enumerate() {
+                assert!(!st.aux_len().is_power_of_two(), "{name} stage {s}: aux_len {}", st.aux_len());
+            }
+        }
+    }
+
+    /// Rank of `rows` (each a vector over `EF`) by Gaussian elimination.
+    fn rank(mut rows: Vec<Vec<EF>>) -> usize {
+        let width = rows.first().map_or(0, |r| r.len());
+        let mut rank = 0;
+        for col in 0..width {
+            let Some(p) = (rank..rows.len()).find(|&i| rows[i][col] != EF::ZERO) else { continue };
+            rows.swap(rank, p);
+            let inv = rows[rank][col].inverse();
+            for i in 0..rows.len() {
+                if i != rank && rows[i][col] != EF::ZERO {
+                    let f = rows[i][col] * inv;
+                    for j in col..width {
+                        let v = rows[rank][j];
+                        rows[i][j] -= f * v;
+                    }
+                }
+            }
+            rank += 1;
+            if rank == rows.len() {
+                break;
+            }
+        }
+        rank
+    }
+
+    /// The OOD samples' weights on a stage's uniform pad form a matrix of full
+    /// row rank at the shipped geometry: the answers are `samples` independent
+    /// uniform-shifted values, which is what hides them.  (The weights are
+    /// `eq(pt_aux)` over the pad entries; the main block adds an unknown that
+    /// the pad covers, so the pad matrix alone must have rank `samples`.)
+    #[test]
+    fn ood_pad_weight_matrix_has_full_rank() {
+        let mut rng = StdRng::seed_from_u64(0x9ad);
+        for (name, cfg, lsh) in schedules() {
+            let stages = zk_stages(&cfg, lsh);
+            for s in 1..stages.len() {
+                let next = stages[s];
+                let samples = cfg.round_parameters[s - 1].ood_samples;
+                let pad_from = next.carried_offset() + next.carried;
+                let rows: Vec<Vec<EF>> = (0..samples)
+                    .map(|_| {
+                        let pt_aux: Vec<EF> = (0..next.aux_vars()).map(|_| rand_ef(&mut rng)).collect();
+                        eq_lsb(&pt_aux)[pad_from..next.aux_len()].to_vec()
+                    })
+                    .collect();
+                assert!(rows[0].len() >= samples, "{name} stage {s}: pad narrower than samples");
+                assert_eq!(rank(rows), samples, "{name} stage {s}: pad weights are dependent");
+            }
+        }
+    }
+
+    /// F2: the final mix `γ⋆` is a proximity-gap step at the last oracle's
+    /// rate; with its grind (before the challenge) it meets the component
+    /// target, and without the grind it does not.
+    #[test]
+    fn the_final_mix_meets_the_target() {
+        let params = zk_compact_parameters();
+        let cfg = zk_compact_whir_config(21);
+        let last = *zk_stages(&cfg, 21).last().unwrap();
+        let raw = final_mix_bits(&last, params.johnson_m);
+        // The review's 107.583491 bits is the pre-F1 geometry; the extra pad
+        // row of stage 3 moves the last oracle's rate a little.
+        assert!((raw - 107.6).abs() < 0.2, "the final mix is about 107.6 bits, got {raw}");
+        let pow = final_mix_pow_bits(&cfg);
+        assert_eq!(pow, ZK_FINAL_MIX_POW_BITS);
+        assert!(raw.floor() < params.component_target_bits, "the mix needs its grind");
+        assert!(raw.floor() + pow as f64 >= params.component_target_bits, "{raw} + {pow}");
+        assert!(raw.floor() + (pow - 1) as f64 <= params.component_target_bits, "one bit fewer fails");
+    }
+}

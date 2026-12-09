@@ -360,7 +360,7 @@ impl<HV> RecursiveZkWhirVerifier<HV> {
         assert_eq!(proof.round_sumcheck_polys.len(), n - 1);
         assert_eq!(proof.round_query_openings.len(), n);
         assert_eq!(proof.final_sumcheck_polys.len(), folds[n - 1]);
-        assert_eq!(proof.folding_pow.len(), folds.iter().sum::<usize>() + n - 1);
+        assert_eq!(proof.folding_pow.len(), folds.iter().sum::<usize>() + n - 1 + 1);
         assert_eq!(proof.final_poly.len(), stages[n - 1].coefficients());
         assert!(
             proof.batch_evaluations.len() == 2
@@ -642,6 +642,13 @@ impl<HV> RecursiveZkWhirVerifier<HV> {
         let last = stages[n - 1];
         let mu_star = masks_sent[n];
         observe_ext_element::<C, FC>(builder, challenger, mu_star);
+        // the grind before γ⋆: the last entry of `folding_pow`
+        grind::<C, FC>(
+            builder,
+            challenger,
+            zkm_pcs::whir::zk::final_mix_pow_bits(config),
+            *proof.folding_pow.last().expect("zk whir: final mix pow"),
+        );
         let gamma_star = challenger.sample_ext(builder);
         for &d in &proof.final_poly {
             observe_ext_element::<C, FC>(builder, challenger, d);

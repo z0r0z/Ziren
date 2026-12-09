@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::whir::config::WhirConfig;
-use crate::whir::zk::{region_cells, zk_stages, ZkStage, EF_DIM, ZK_MASK_COORDS};
+use crate::whir::zk::{region_cells, zk_stages_unchecked, ZkStage, EF_DIM, ZK_MASK_COORDS};
 use crate::zk_mask::{ZkCellLayout, GKR_MASK_DEGREE};
 
 /// `⌊100·log2 p⌋` for KoalaBear, `p = 2^31 − 2^24 + 1`.
@@ -81,6 +81,27 @@ pub struct StageBudget {
     pub fold_bits: f64,
 }
 
+/// The checks every stage must pass for the oracle to hide what it opens: row
+/// seeds outnumber queries, the fold's mask covers what its sumcheck reveals
+/// and the pad covers the out-of-domain samples.
+fn structural_checks(check: &mut impl FnMut(bool, String), s: usize, st: &StageBudget) {
+    check(
+        st.queries < st.seeds,
+        alloc::format!("stage {s} row seeds: {} queries, {} seeds", st.queries, st.seeds),
+    );
+    check(
+        st.mask_revealed <= st.mask_coefficients,
+        alloc::format!(
+            "stage {s} mask: {} revealed, {} coefficients",
+            st.mask_revealed,
+            st.mask_coefficients
+        ),
+    );
+    if let Some((pad, samples)) = st.ood_pad {
+        check(samples <= pad, alloc::format!("stage {s} ood pad: {samples} > {pad}"));
+    }
+}
+
 /// What the verifier of one zk shard learns against what the prover
 /// committed; see the module documentation.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +119,9 @@ pub struct ZkBudget {
     /// random rows each column carries.
     pub column_coordinates: usize,
     pub random_rows: usize,
+    /// The final mix `γ⋆` of the last stage: its proximity-gap term with the
+    /// grind before the challenge included.
+    pub final_mix_bits: f64,
     pub target_bits: f64,
 }
 
@@ -114,7 +138,7 @@ impl ZkBudget {
     ) -> Self {
         let params = crate::whir::zk::zk_compact_parameters();
         let m = params.johnson_m;
-        let stages = zk_stages(config, lsh);
+        let stages = zk_stages_unchecked(config, lsh);
         let rounds = &config.round_parameters;
         let n = rounds.len();
         let stage_budget = |s: usize, stage: &ZkStage| {
@@ -165,8 +189,32 @@ impl ZkBudget {
             mask_cells_used: layout.end + stripes * EF_DIM,
             column_coordinates: COLUMN_EVALUATIONS * EF_DIM,
             random_rows: crate::shard_level::zk::zk_random_rows_for_dim(EF_DIM),
+            final_mix_bits: crate::whir::zk::final_mix_bits(stages.last().expect("a stage"), m)
+                .floor()
+                + crate::whir::zk::final_mix_pow_bits(config) as f64,
             target_bits: params.component_target_bits,
         }
+    }
+
+    /// The structural budgets of the zk stages of `config` at `lsh` alone
+    /// (seeds against queries, mask against what the fold reveals, pad
+    /// against OOD samples), one line each; the prover, the verifier and the
+    /// circuit assert it empty through [`zk_stages`].
+    ///
+    /// [`zk_stages`]: crate::whir::zk::zk_stages
+    pub fn stage_violations(config: &WhirConfig, lsh: usize) -> Vec<String> {
+        let layout = ZkCellLayout::for_shard(EF_DIM, 20, 1);
+        let budget = Self::for_schedule(config, lsh, &layout, 1, 1);
+        let mut out = Vec::new();
+        let mut check = |ok: bool, what: String| {
+            if !ok {
+                out.push(what);
+            }
+        };
+        for (s, st) in budget.stages.iter().enumerate() {
+            structural_checks(&mut check, s, st);
+        }
+        out
     }
 
     /// The fewest bits an unopened leaf of any oracle keeps.
@@ -189,21 +237,7 @@ impl ZkBudget {
             }
         };
         for (s, st) in self.stages.iter().enumerate() {
-            check(
-                st.queries < st.seeds,
-                alloc::format!("stage {s} row seeds: {} queries, {} seeds", st.queries, st.seeds),
-            );
-            check(
-                st.mask_revealed <= st.mask_coefficients,
-                alloc::format!(
-                    "stage {s} mask: {} revealed, {} coefficients",
-                    st.mask_revealed,
-                    st.mask_coefficients
-                ),
-            );
-            if let Some((pad, samples)) = st.ood_pad {
-                check(samples <= pad, alloc::format!("stage {s} ood pad: {samples} > {pad}"));
-            }
+            structural_checks(&mut check, s, st);
             check(
                 st.query_bits >= self.target_bits,
                 alloc::format!("stage {s} query phase: {:.2} bits", st.query_bits),
@@ -221,8 +255,13 @@ impl ZkBudget {
             self.column_coordinates <= self.random_rows,
             alloc::format!(
                 "column coordinates: {} learned, {} random rows",
-                self.column_coordinates, self.random_rows
+                self.column_coordinates,
+                self.random_rows
             ),
+        );
+        check(
+            self.final_mix_bits >= self.target_bits,
+            alloc::format!("final mix gamma*: {:.2} bits", self.final_mix_bits),
         );
         out
     }
@@ -266,6 +305,7 @@ impl fmt::Display for ZkBudget {
         writeln!(f, "mask_cells_used = {}   # masks + stripe blinds", self.mask_cells_used)?;
         writeln!(f, "column_coordinates = {}", self.column_coordinates)?;
         writeln!(f, "random_rows = {}", self.random_rows)?;
+        writeln!(f, "final_mix_bits = {:.2}", self.final_mix_bits)?;
         writeln!(f, "target_bits = {}", self.target_bits)?;
         writeln!(f, "holds = {}", self.holds())
     }
@@ -303,7 +343,9 @@ impl ZkErrors {
         // GKR rounds, the two leaf claims, the zerocheck's and the jagged
         // reduction's.
         let cell_claims = layout.gkr.len() + 4;
-        // μ batches the claims; each stage's ε and the base case's γ⋆.
+        // μ batches the claims; each stage's ε and the base case's γ⋆.  Only
+        // the Schwartz–Zippel part of γ⋆ counts here; its proximity-gap part
+        // is `ZkBudget::final_mix_bits`.
         units += cell_claims + budget.stages.len() + 1;
         Self {
             soundness_units: units,

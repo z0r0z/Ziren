@@ -56,6 +56,10 @@ pub struct Hooks {
     /// coordinates, every folded oracle's seeds, masks and pad, and the base
     /// case's mask row.
     pub whir_masks_off: bool,
+    /// The hiding WHIR's randomness families off one at a time (a mask of the
+    /// `WHIR_*` bits), on top of [`Self::whir_masks_off`] which is all of
+    /// them.
+    pub whir_off: u8,
     /// Every mask-region cell zero (before [`Self::region`] applies).
     pub region_zero: bool,
     /// Mask-region cells set to these values after they are drawn.
@@ -102,8 +106,29 @@ pub(crate) fn random_rows() -> RandomRows {
     read(|h| h.random_rows.clone()).unwrap_or_default()
 }
 
-pub(crate) fn whir_masks_off() -> bool {
-    read(|h| h.whir_masks_off).unwrap_or(false)
+/// Row seeds of every oracle (the input's and every folded stage's).
+pub const WHIR_SEEDS: u8 = 1;
+/// Mask coordinates: `G`'s and every folded stage's fold mask.
+pub const WHIR_STAGE_MASKS: u8 = 2;
+/// The uniform pad of every folded stage's auxiliary block (what the OOD
+/// answers weigh).
+pub const WHIR_PADS: u8 = 4;
+/// The base case's mask row `g`.
+pub const WHIR_MASK_ROW: u8 = 8;
+/// Every family.
+pub const WHIR_ALL: u8 = 15;
+
+/// Whether the randomness `family` (a `WHIR_*` bit) is switched off.
+pub(crate) fn whir_family_off(family: u8) -> bool {
+    read(|h| h.whir_masks_off || h.whir_off & family != 0).unwrap_or(false)
+}
+
+/// One lock the tests that set hooks, or read what they change, hold, so the
+/// process-wide setting is not seen by a test running beside them.
+#[cfg(test)]
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Apply the region hooks to freshly drawn mask-region cells over `T`.
