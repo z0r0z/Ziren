@@ -3,13 +3,12 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::fmt::Debug;
 use core::borrow::Borrow;
-use core::iter::repeat;
 use itertools::Itertools;
 
 use once_cell::sync::Lazy;
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_koala_bear::KoalaBear;
-use p3_symmetric::{CryptographicHasher, Permutation};
+use p3_symmetric::CryptographicHasher;
 use p3_util::reverse_slice_index_bits;
 use rayon::iter::IndexedParallelIterator;
 use rayon::iter::ParallelIterator;
@@ -135,10 +134,8 @@ impl FieldHasher<KoalaBear> for CompressedSC {
     type Digest = [KoalaBear; DIGEST_SIZE];
 
     fn constant_compress(input: [Self::Digest; 2]) -> Self::Digest {
-        let mut pre_iter = input.into_iter().flatten().chain(repeat(KoalaBear::ZERO));
-        let mut pre = core::array::from_fn(move |_| pre_iter.next().unwrap());
-        (inner_perm()).permute_mut(&mut pre);
-        pre[..DIGEST_SIZE].try_into().unwrap()
+        // Feed-forward truncation: the same compressor as the MMCS trees.
+        zkm_pcs::compress_digests(&inner_perm(), input)
     }
 }
 

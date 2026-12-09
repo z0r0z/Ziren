@@ -4,7 +4,7 @@ use p3_challenger::DuplexChallenger;
 use p3_field::{extension::QuinticTrinomialExtensionField, Field};
 use p3_koala_bear::{KoalaBear, Poseidon2KoalaBear};
 use p3_merkle_tree::MerkleTreeMmcs;
-use p3_symmetric::{PaddingFreeSponge, TruncatedPermutation};
+use p3_symmetric::{CryptographicPermutation, PaddingFreeSponge, PseudoCompressionFunction};
 use zkm_primitives::poseidon2_init;
 
 pub const DIGEST_SIZE: usize = 8;
@@ -14,7 +14,7 @@ pub type InnerVal = KoalaBear;
 pub type InnerChallenge = QuinticTrinomialExtensionField<InnerVal>;
 pub type InnerPerm = Poseidon2KoalaBear<16>;
 pub type InnerHash = PaddingFreeSponge<InnerPerm, 16, 8, DIGEST_SIZE>;
-pub type InnerCompress = TruncatedPermutation<InnerPerm, 2, 8, 16>;
+pub type InnerCompress = FeedForwardCompress<InnerPerm, 2, 8, 16>;
 pub type InnerValMmcs = MerkleTreeMmcs<
     <InnerVal as Field>::Packing,
     <InnerVal as Field>::Packing,
@@ -24,6 +24,65 @@ pub type InnerValMmcs = MerkleTreeMmcs<
     8,
 >;
 pub type InnerChallenger = DuplexChallenger<InnerVal, InnerPerm, 16, 8>;
+
+/// The Merkle compression of every inner-ring tree: **feed-forward truncation**,
+/// `C(L, R) = prefix_8(P(x) + x)` with `x = L || R`.
+///
+/// A plain truncated permutation `prefix_8(P(x))` is invertible on demand
+/// (`x = P^-1(d || s)` is a chosen-output preimage, two suffixes a collision).
+/// The feed-forward (Davies-Meyer shape) removes that construction: a preimage
+/// of `d` must solve `P(x)[0..8] + x[0..8] = d`, with no inverse-permutation
+/// shortcut.  It costs `CHUNK` additions per compression and no change to the
+/// permutation (or its AIR).
+///
+/// All `WIDTH` lanes of a compression input are payload, so there is no spare
+/// capacity lane for a domain tag.  The separation from leaf hashing and from
+/// the duplex (both return the raw permutation output) is the feed-forward
+/// itself: this is a different function of the same permutation.
+///
+/// Every in-circuit and host copy must agree: see
+/// [`compress_digests`] (host), the recursion compiler's
+/// `poseidon2_compress_v2` (circuit).
+#[derive(Clone, Debug)]
+pub struct FeedForwardCompress<P, const N: usize, const CHUNK: usize, const WIDTH: usize> {
+    perm: P,
+}
+
+impl<P, const N: usize, const CHUNK: usize, const WIDTH: usize>
+    FeedForwardCompress<P, N, CHUNK, WIDTH>
+{
+    pub const fn new(perm: P) -> Self {
+        const {
+            assert!(N > 0);
+            assert!(CHUNK > 0);
+            assert!(CHUNK * N <= WIDTH);
+        }
+        Self { perm }
+    }
+}
+
+impl<T, P, const N: usize, const CHUNK: usize, const WIDTH: usize>
+    PseudoCompressionFunction<[T; CHUNK], N> for FeedForwardCompress<P, N, CHUNK, WIDTH>
+where
+    T: Copy + Default + core::ops::Add<Output = T>,
+    P: CryptographicPermutation<[T; WIDTH]>,
+{
+    fn compress(&self, input: [[T; CHUNK]; N]) -> [T; CHUNK] {
+        let mut pre = [T::default(); WIDTH];
+        for i in 0..N {
+            pre[i * CHUNK..(i + 1) * CHUNK].copy_from_slice(&input[i]);
+        }
+        let post = self.perm.permute(pre);
+        core::array::from_fn(|i| post[i] + pre[i])
+    }
+}
+
+/// The host compression of two inner-ring digests under `perm`: the one
+/// definition the constant (vk-tree) compressions share with the MMCS type.
+#[must_use]
+pub fn compress_digests(perm: &InnerPerm, input: [[InnerVal; 8]; 2]) -> [InnerVal; 8] {
+    FeedForwardCompress::<InnerPerm, 2, 8, 16>::new(perm.clone()).compress(input)
+}
 
 /// The permutation for inner recursion.
 #[must_use]
@@ -41,10 +100,10 @@ pub mod koala_bear_poseidon2 {
     use p3_fri::{FriParameters, TwoAdicFriPcs};
     use p3_koala_bear::{KoalaBear, Poseidon2KoalaBear};
     use p3_merkle_tree::MerkleTreeMmcs;
-    use p3_symmetric::{Hash, PaddingFreeSponge, TruncatedPermutation};
+    use p3_symmetric::{Hash, PaddingFreeSponge};
     use serde::{Deserialize, Serialize};
 
-    use crate::{Com, StarkGenericConfig, ZeroCommitment, DIGEST_SIZE};
+    use crate::{Com, FeedForwardCompress, StarkGenericConfig, ZeroCommitment, DIGEST_SIZE};
 
     pub type Val = KoalaBear;
     pub type Challenge = QuinticTrinomialExtensionField<Val>;
@@ -52,7 +111,7 @@ pub mod koala_bear_poseidon2 {
     pub type Perm = Poseidon2KoalaBear<16>;
     pub type MyHash = PaddingFreeSponge<Perm, 16, 8, DIGEST_SIZE>;
     pub type DigestHash = Hash<Val, Val, DIGEST_SIZE>;
-    pub type MyCompress = TruncatedPermutation<Perm, 2, 8, 16>;
+    pub type MyCompress = FeedForwardCompress<Perm, 2, 8, 16>;
     pub type ValMmcs =
         MerkleTreeMmcs<<Val as Field>::Packing, <Val as Field>::Packing, MyHash, MyCompress, 2, 8>;
     pub type ChallengeMmcs = ExtensionMmcs<Val, Challenge, ValMmcs>;
@@ -437,5 +496,252 @@ pub mod koala_bear_poseidon2 {
             );
             crate::shard_level::shard_proof::EvaluationProof::Bundle(bundle)
         }
+    }
+}
+
+#[cfg(test)]
+mod feed_forward_tests {
+    use p3_commit::Mmcs;
+    use p3_field::PrimeCharacteristicRing;
+    use p3_koala_bear::{GenericPoseidon2LinearLayersKoalaBear, KoalaBear};
+    use p3_matrix::{dense::RowMajorMatrix, Dimensions};
+    use p3_poseidon2::GenericPoseidon2LinearLayers;
+    use p3_symmetric::{CryptographicHasher, Permutation};
+    use zkm_primitives::{poseidon2_init, POSEIDON2_ROUNDS_F, POSEIDON2_ROUNDS_P, RC_16_38};
+
+    use super::*;
+
+    type F = KoalaBear;
+    type Lin = GenericPoseidon2LinearLayersKoalaBear;
+
+    /// A tiny deterministic generator (no extra dependency).
+    struct Lcg(u64);
+    impl Lcg {
+        fn felt(&mut self) -> F {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            F::from_u32(((self.0 >> 33) as u32) % 2_130_706_433)
+        }
+        fn digest(&mut self) -> [F; 8] {
+            core::array::from_fn(|_| self.felt())
+        }
+    }
+
+    type Mat = [[F; 16]; 16];
+
+    /// The 16x16 matrix of a linear layer, by its action on the basis.
+    fn matrix_of(layer: impl Fn(&mut [F; 16])) -> Mat {
+        let mut m = [[F::ZERO; 16]; 16];
+        for j in 0..16 {
+            let mut e = [F::ZERO; 16];
+            e[j] = F::ONE;
+            layer(&mut e);
+            for i in 0..16 {
+                m[i][j] = e[i];
+            }
+        }
+        m
+    }
+
+    fn invert(m: &Mat) -> Mat {
+        let mut a = *m;
+        let mut inv = [[F::ZERO; 16]; 16];
+        for i in 0..16 {
+            inv[i][i] = F::ONE;
+        }
+        for c in 0..16 {
+            let p = (c..16).find(|&r| a[r][c] != F::ZERO).expect("invertible");
+            a.swap(c, p);
+            inv.swap(c, p);
+            let d = a[c][c].inverse();
+            for k in 0..16 {
+                a[c][k] *= d;
+                inv[c][k] *= d;
+            }
+            for r in 0..16 {
+                if r != c && a[r][c] != F::ZERO {
+                    let f = a[r][c];
+                    for k in 0..16 {
+                        let (x, y) = (a[c][k], inv[c][k]);
+                        a[r][k] -= f * x;
+                        inv[r][k] -= f * y;
+                    }
+                }
+            }
+        }
+        inv
+    }
+
+    fn apply(m: &Mat, s: &[F; 16]) -> [F; 16] {
+        core::array::from_fn(|i| (0..16).map(|j| m[i][j] * s[j]).sum())
+    }
+
+    /// Reference Poseidon2 and its inverse, from the repo's own constants.
+    struct Ref {
+        me: Mat,
+        me_inv: Mat,
+        mi: Mat,
+        mi_inv: Mat,
+    }
+    impl Ref {
+        fn new() -> Self {
+            let me = matrix_of(|s| Lin::external_linear_layer(s));
+            let mi = matrix_of(|s| Lin::internal_linear_layer(s));
+            Self { me_inv: invert(&me), mi_inv: invert(&mi), me, mi }
+        }
+        fn forward(&self, mut s: [F; 16]) -> [F; 16] {
+            let half = POSEIDON2_ROUNDS_F / 2;
+            s = apply(&self.me, &s);
+            for r in 0..half {
+                for i in 0..16 {
+                    s[i] = (s[i] + RC_16_38[r][i]).cube();
+                }
+                s = apply(&self.me, &s);
+            }
+            for r in half..half + POSEIDON2_ROUNDS_P {
+                s[0] = (s[0] + RC_16_38[r][0]).cube();
+                s = apply(&self.mi, &s);
+            }
+            for r in half + POSEIDON2_ROUNDS_P..POSEIDON2_ROUNDS_F + POSEIDON2_ROUNDS_P {
+                for i in 0..16 {
+                    s[i] = (s[i] + RC_16_38[r][i]).cube();
+                }
+                s = apply(&self.me, &s);
+            }
+            s
+        }
+        fn inverse(&self, mut s: [F; 16]) -> [F; 16] {
+            // 3 * 1420470955 = 1 mod (p - 1): the cube root.
+            let cbrt = |x: F| x.exp_u64(1_420_470_955);
+            let half = POSEIDON2_ROUNDS_F / 2;
+            for r in (half + POSEIDON2_ROUNDS_P..POSEIDON2_ROUNDS_F + POSEIDON2_ROUNDS_P).rev() {
+                s = apply(&self.me_inv, &s);
+                for i in 0..16 {
+                    s[i] = cbrt(s[i]) - RC_16_38[r][i];
+                }
+            }
+            for r in (half..half + POSEIDON2_ROUNDS_P).rev() {
+                s = apply(&self.mi_inv, &s);
+                s[0] = cbrt(s[0]) - RC_16_38[r][0];
+            }
+            for r in (0..half).rev() {
+                s = apply(&self.me_inv, &s);
+                for i in 0..16 {
+                    s[i] = cbrt(s[i]) - RC_16_38[r][i];
+                }
+            }
+            apply(&self.me_inv, &s)
+        }
+    }
+
+    /// The old compressor: the truncated bare permutation.
+    fn old_compress(perm: &InnerPerm, [l, r]: [[F; 8]; 2]) -> [F; 8] {
+        let mut pre = [F::ZERO; 16];
+        pre[..8].copy_from_slice(&l);
+        pre[8..].copy_from_slice(&r);
+        perm.permute(pre)[..8].try_into().unwrap()
+    }
+
+    #[test]
+    fn reference_permutation_and_inverse_match_the_real_one() {
+        let perm = poseidon2_init();
+        let r = Ref::new();
+        let mut g = Lcg(1);
+        for _ in 0..8 {
+            let x: [F; 16] = core::array::from_fn(|_| g.felt());
+            assert_eq!(r.forward(x), perm.permute(x), "reference forward == the real permutation");
+            assert_eq!(r.inverse(perm.permute(x)), x, "inverse rounds invert it");
+        }
+    }
+
+    #[test]
+    fn new_compression_differs_and_the_inverse_construction_fails() {
+        let perm = poseidon2_init();
+        let r = Ref::new();
+        let mut g = Lcg(7);
+        for _ in 0..8 {
+            let (d, s, s2) = (g.digest(), g.digest(), g.digest());
+            let pre = |suffix: [F; 8]| {
+                let mut st = [F::ZERO; 16];
+                st[..8].copy_from_slice(&d);
+                st[8..].copy_from_slice(&suffix);
+                r.inverse(st)
+            };
+            let (x, x2) = (pre(s), pre(s2));
+            let split = |x: [F; 16]| -> [[F; 8]; 2] {
+                [x[..8].try_into().unwrap(), x[8..].try_into().unwrap()]
+            };
+            assert_ne!(x, x2);
+            // The attack on the OLD compressor: a chosen-output preimage and a collision.
+            assert_eq!(old_compress(&perm, split(x)), d);
+            assert_eq!(old_compress(&perm, split(x2)), d);
+            // The same inputs under the NEW compressor hit neither.
+            let (c, c2) = (compress_digests(&perm, split(x)), compress_digests(&perm, split(x2)));
+            assert_ne!(c, d, "chosen-output preimage is gone");
+            assert_ne!(c, c2, "the two-inverse collision is gone");
+            assert_ne!(c, old_compress(&perm, split(x)), "new differs from old");
+        }
+    }
+
+    #[test]
+    fn compression_is_prefix_of_permutation_plus_input() {
+        let perm = poseidon2_init();
+        let mut g = Lcg(9);
+        let (l, r) = (g.digest(), g.digest());
+        let mut pre = [F::ZERO; 16];
+        pre[..8].copy_from_slice(&l);
+        pre[8..].copy_from_slice(&r);
+        let post = perm.permute(pre);
+        let expect: [F; 8] = core::array::from_fn(|i| post[i] + pre[i]);
+        assert_eq!(compress_digests(&perm, [l, r]), expect);
+        let c = FeedForwardCompress::<InnerPerm, 2, 8, 16>::new(perm);
+        assert_eq!(c.compress([l, r]), expect);
+    }
+
+    /// Domain separation: a leaf of one block is `P(m || 0)[..8]`, which the old
+    /// compressor reproduced as `C(m, 0)`; the feed-forward compressor does not.
+    #[test]
+    fn leaf_hash_and_compression_are_separated() {
+        let perm = poseidon2_init();
+        let hasher = InnerHash::new(perm.clone());
+        let mut g = Lcg(11);
+        let m = g.digest();
+        let leaf: [F; 8] = hasher.hash_iter(m);
+        let zero = [F::ZERO; 8];
+        assert_eq!(old_compress(&perm, [m, zero]), leaf, "old: a leaf collides with C(m, 0)");
+        assert_ne!(compress_digests(&perm, [m, zero]), leaf, "new: separated");
+    }
+
+    /// Merkle round trip on the real MMCS (packed commit, scalar verify).
+    #[test]
+    fn merkle_round_trip_and_tamper() {
+        let perm = poseidon2_init();
+        let mmcs = InnerValMmcs::new(InnerHash::new(perm.clone()), InnerCompress::new(perm), 0);
+        let mut g = Lcg(13);
+        for log_h in [1usize, 3, 6, 9] {
+            let h = 1usize << log_h;
+            let m = RowMajorMatrix::new((0..h * 5).map(|_| g.felt()).collect::<Vec<_>>(), 5);
+            let (commit, data) = mmcs.commit_matrix(m);
+            let dims = [Dimensions { width: 5, height: h }];
+            for idx in [0, h / 2, h - 1] {
+                let opening = mmcs.open_batch(idx, &data);
+                mmcs.verify_batch(&commit, &dims, idx, (&opening).into()).unwrap();
+                let mut bad = opening.clone();
+                bad.opened_values[0][0] += F::ONE;
+                assert!(mmcs.verify_batch(&commit, &dims, idx, (&bad).into()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn hash_bind_matches_the_compressor() {
+        let mut g = Lcg(17);
+        let raw = g.digest();
+        let (rc, cc) = (vec![4usize, 8], vec![3usize, 5]);
+        let hash = crate::jagged_pcs::jagged_geometry_hash(&rc, &cc);
+        let perm = poseidon2_init();
+        assert_eq!(
+            crate::jagged_pcs::jagged_hash_bind_modified(raw, &rc, &cc),
+            compress_digests(&perm, [raw, hash])
+        );
     }
 }
