@@ -776,6 +776,73 @@ pub const MAX_ROUND_LOG_AREA: u32 = 30;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::whir::jagged::{
+        check_stripe_cap, WhirProfile, COMPRESS_MAX_STRIPES, CORE_MAX_STRIPES, WRAP_MAX_STRIPES,
+    };
+
+    /// The cap of every profile is the constant its schedule's batching term is
+    /// charged at, and the check accepts exactly that many stripes.
+    #[test]
+    fn stripe_cap_is_the_charged_count() {
+        const LSH: usize = 21;
+        let stripe = 1usize << LSH;
+        for (profile, cap) in [
+            (WhirProfile::Core, CORE_MAX_STRIPES),
+            (WhirProfile::Shrink, CORE_MAX_STRIPES),
+            (WhirProfile::Compress, COMPRESS_MAX_STRIPES),
+            (WhirProfile::Wrap, WRAP_MAX_STRIPES),
+        ] {
+            assert_eq!(profile.max_stripes(), cap);
+            assert!(check_stripe_cap(profile, LSH, [(cap - 1) * stripe, stripe]).is_ok());
+            assert!(check_stripe_cap(profile, LSH, [cap * stripe]).is_ok());
+            assert!(check_stripe_cap(profile, LSH, [cap * stripe, stripe]).is_err());
+            assert!(check_stripe_cap(profile, LSH, [usize::MAX, usize::MAX]).is_err());
+        }
+    }
+
+    /// The pin classes against the caps: the root class, the only one the
+    /// published compress proof commits under, is inside the compress cap, and
+    /// every class is inside the core cap the nodes below the root are charged
+    /// at.  The largest class (two rounds of `2^27` cells) is exactly the
+    /// compress cap.
+    #[test]
+    fn pin_classes_against_the_stripe_caps() {
+        let stripes = |c: RecursionPins| (c.prep.area + c.main.area) >> 21;
+        let root = stripes(RecursionPins::class(RecursionPins::ROOT_CLASS));
+        assert_eq!(root, 32);
+        assert!(root <= COMPRESS_MAX_STRIPES);
+        let counts: Vec<usize> = RECURSION_PIN_CLASSES.iter().map(|c| stripes(*c)).collect();
+        assert_eq!(counts, [32, 64, 128]);
+        assert!(counts.iter().all(|n| *n <= CORE_MAX_STRIPES));
+        // The compress cap is the largest class, so every class fits it.
+        assert_eq!(counts[RecursionPins::LAST_CLASS], COMPRESS_MAX_STRIPES);
+    }
+
+    /// The most trace-round stripes the native core verifier admits from the
+    /// area bound alone: the global and main rounds hold under `2^30` cells,
+    /// the global round committed at its pinned class ([`global_round_class`]),
+    /// the main round in whole blocks rounded to a multiple of 8 above 4
+    /// ([`committed_dense_len`]).  The preprocessed round comes on top.
+    #[test]
+    fn core_trace_round_stripes_bound() {
+        const LSH: usize = 21;
+        let block = 1usize << LSH;
+        let limit = 1usize << MAX_ROUND_LOG_AREA;
+        let one = committed_dense_len(limit - 1, LSH) / block;
+        let mut two = 0;
+        for class in global_round_classes(LSH) {
+            // The fewest global cells that land in this class.
+            let below = if class > GLOBAL_ROUND_PIN_BLOCKS { class / 2 } else { 0 };
+            let g = below * block + 1;
+            assert_eq!(global_round_class(g, LSH), Some(class));
+            let m = limit - 1 - g;
+            two = two.max(class + committed_dense_len(m, LSH) / block);
+        }
+        assert_eq!(one, 512);
+        assert_eq!(two, 640);
+        // Preprocessed round (32 blocks) on top: the core cap.
+        assert_eq!(two + 32, CORE_MAX_STRIPES);
+    }
     use p3_field::PrimeCharacteristicRing;
     use p3_koala_bear::KoalaBear;
 

@@ -150,7 +150,7 @@ pub fn shrink_whir_config(lsh: usize) -> WhirConfig {
 }
 
 /// Stripes a core (or shrink) proof batches at most; the schedule is checked here.
-pub const CORE_MAX_STRIPES: usize = 544;
+pub const CORE_MAX_STRIPES: usize = 672;
 
 fn core_schedule(lsh: usize, start: usize, raw_floor: Option<f64>) -> WhirConfig {
     let mut config = core_whir_config_without_batch_grind(lsh, start, raw_floor);
@@ -227,9 +227,9 @@ pub fn query_grinding_bits() -> usize {
 /// Grinding bits on the stripe batching.
 ///
 /// The batch combines every stripe of both committed rounds with the powers of
-/// one challenge, at most 544 stripes on a core shard, and its error is the
+/// one challenge, at most 672 stripes on a core shard, and its error is the
 /// proximity-gap error of the first code over that many words,
-/// `(t - 1) · ((1 - rho)/2 · n + 1) / |F|`: 124 bits at `t = 544`.  The grind
+/// `(t - 1) · ((1 - rho)/2 · n + 1) / |F|`: 123 bits at `t = 672`.  The grind
 /// leaves that error as it is and makes each attempt at another challenge
 /// cost `2^14` hashes, so the term counts as 138 bits of work, above the
 /// query rounds, for one grind of `2^14` per opening.
@@ -402,6 +402,51 @@ impl WhirProfile {
             false
         }
     }
+}
+
+impl WhirProfile {
+    /// The stripes a proof under this profile batches at most: the count its
+    /// batching term is charged at ([`CORE_MAX_STRIPES`] and the like).  The
+    /// verifiers reject a proof past it ([`check_stripe_cap`]), because the
+    /// stripe count comes from the committed round areas, which the schedule
+    /// itself does not bound.
+    pub const fn max_stripes(self) -> usize {
+        match self {
+            Self::Core | Self::Shrink => CORE_MAX_STRIPES,
+            Self::Compress => COMPRESS_MAX_STRIPES,
+            Self::Wrap => WRAP_MAX_STRIPES,
+            #[cfg(feature = "compact-shrink")]
+            Self::CompactShrink => super::compact_params::COMPACT_MAX_STRIPES,
+            #[cfg(feature = "zk")]
+            Self::ZkCompactShrink | Self::ZkPoseidon2 => super::zk::ZK_MAX_STRIPES,
+        }
+    }
+}
+
+/// The stripes of committed rounds of the given areas at stacking height
+/// `log_stacking_height`: the sum of `area >> log_stacking_height`, the count
+/// the opening batches.
+pub fn total_stripes(areas: impl IntoIterator<Item = usize>, log_stacking_height: usize) -> usize {
+    areas.into_iter().map(|area| area >> log_stacking_height).fold(0usize, usize::saturating_add)
+}
+
+/// Reject a proof whose rounds batch more stripes than `profile` is charged
+/// for.  `areas` are the committed areas of every round (the preprocessed
+/// round, the global rounds, the main round).
+pub fn check_stripe_cap(
+    profile: WhirProfile,
+    log_stacking_height: usize,
+    areas: impl IntoIterator<Item = usize>,
+) -> Result<(), alloc::string::String> {
+    let total = total_stripes(areas, log_stacking_height);
+    let cap = profile.max_stripes();
+    if total > cap {
+        return Err(alloc::format!(
+            "the opening batches {total} stripes, more than the {cap} the {profile:?} schedule's \
+             batching term is charged at"
+        ));
+    }
+    Ok(())
 }
 
 /// The schedule of `profile` at stacking height `lsh`.
@@ -600,15 +645,71 @@ pub fn dkt_bounds(coefficients: f64, n: f64, radius: DktRadius, curve: f64) -> (
     let b_jet = (t / sqrt_rm).ceil() - 1.0;
     let b_z = (t * t / (3.0 * rho_minus)).ceil() - 1.0;
     let l = d + 1.0;
-    let bcf = (2.0 * b_jet - 1.0) * b_z
-        + (n - l + 1.0) / (agree - l + 1.0) * (curve * b_jet + b_z * dkt_psi(d, b_jet))
-        + curve * (n - l) * b_jet;
+    let e_ord = |h: f64, b: f64| {
+        (2.0 * b - 1.0) * h
+            + (n - l + 1.0) / (agree - l + 1.0) * (curve * b + h * dkt_psi(d, b))
+            + curve * (n - l) * b
+    };
+    // A curve of degree `curve > 1` needs the challenge degree of the curve
+    // (DKT26 Remark 6.1, Equation (18)): `ceil(curve * t^2 / (3 rho_-)) - 1`,
+    // not the line's.  The finite interpolation certificate below is a second
+    // sufficient bound; the smaller of the two is charged.  Lines (`curve = 1`,
+    // every fold) keep the line value, so no schedule value moves.
+    let bcf = if curve > 1.0 {
+        let h_curve = (curve * t * t / (3.0 * rho_minus)).ceil() - 1.0;
+        let corrected = e_ord(h_curve, b_jet);
+        match dkt_finite_certificate(coefficients, n, agree, curve) {
+            Some(finite) => corrected.min(finite),
+            None => corrected,
+        }
+    } else {
+        e_ord(b_z, b_jet)
+    };
     let list = if agree * agree > n * d {
         b_jet.min((n * (agree - d) / (agree * agree - n * d)).floor())
     } else {
         b_jet
     };
     (bcf, list)
+}
+
+/// The finite order-zero interpolation certificate of the quantum review
+/// (round 2, `finite_certificate`) at multiplicity 3: exact integer dimension
+/// counts over the jet degrees `b`, the challenge degree `h` they force, and
+/// the Lemma 4.3 `E_ord` bound at that `(b, h)`; the least over `b`.  It
+/// searches a finite support of the degree bounds, never words or challenges.
+fn dkt_finite_certificate(coefficients: f64, n: f64, agree: f64, curve: f64) -> Option<f64> {
+    let k = coefficients as i128;
+    let d = k - 1;
+    let n_i = n as i128;
+    let a = agree as i128;
+    let ell = curve as i128;
+    let m: i128 = 3;
+    let c = m * a;
+    let mut best: Option<f64> = None;
+    for b in 1..=((c - 1) / d) {
+        let local_b = (m - 1).min(b);
+        let kk: i128 = (0..=b).map(|j| c - d * j).sum();
+        let w: i128 = (0..=b).map(|j| j * (c - d * j)).sum();
+        let r: i128 = n_i * (0..=local_b).map(|j| m - j).sum::<i128>();
+        let v: i128 = n_i * (0..=local_b).map(|j| j * (m - j)).sum::<i128>();
+        if kk <= r {
+            continue;
+        }
+        let h = (ell * b).max(ell * (w - v) / (kk - r)).max(0);
+        let nvar: i128 = (0..=b).map(|j| (c - d * j) * (h + 1 - ell * j)).sum();
+        let neq: i128 = n_i * (0..=local_b).map(|j| (m - j) * (h + 1 - ell * j)).sum::<i128>();
+        if nvar <= neq {
+            continue;
+        }
+        let (bf, hf, df) = (b as f64, h as f64, d as f64);
+        let psi = dkt_psi(df, bf);
+        let bound = (2.0 * bf - 1.0) * hf
+            + curve * (n - df - 1.0) * bf
+            + (n - df) / (agree - df) * (curve * bf + hf * psi);
+        best = Some(best.map_or(bound, |x: f64| x.min(bound)));
+    }
+    best
 }
 
 /// The accounting the folding grinds were sized with (frozen with the
@@ -658,7 +759,7 @@ pub fn curve_theorem_m(m0: usize) -> usize {
 pub const BATCHING_TARGET_BITS: f64 = 128.0;
 
 /// Stripes a compress proof batches at most (the schedule is checked here).
-pub const COMPRESS_MAX_STRIPES: usize = 64;
+pub const COMPRESS_MAX_STRIPES: usize = 128;
 
 /// Stripes a wrap proof batches at most.
 pub const WRAP_MAX_STRIPES: usize = 24;
@@ -711,7 +812,13 @@ pub fn batching_soundness_bits(log_inv_rate: f64, log_n: usize, m0: usize, strip
     } else {
         DktRadius::Multiplicity(m0)
     };
-    let (bcf, _) = dkt_bounds(n * 2f64.powf(-log_inv_rate), n, radius, stripes.saturating_sub(1).max(1) as f64);
+    let curve = stripes.saturating_sub(1).max(1) as f64;
+    let coefficients = n * 2f64.powf(-log_inv_rate);
+    let (mut bcf, _) = dkt_bounds(coefficients, n, radius, curve);
+    if m0 == 0 {
+        // Unique decoding also admits the plain curve bound `ell ((n - k)/2 + 1)`.
+        bcf = bcf.min(curve * ((n - coefficients) / 2.0 + 1.0));
+    }
     let log_field = crate::air::EXTENSION_DEGREE as f64
         * (<JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
     log_field - bcf.log2()

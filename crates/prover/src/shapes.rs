@@ -536,9 +536,84 @@ impl ZKMProofShape {
         reduce_batch_size: usize,
         machine: &CoreMachine,
     ) -> impl Iterator<Item = Self> + 'a {
+        let normalize = Self::generate_normalize(machine);
+        let global_rounds = Self::generate_global_rounds(machine);
+        Self::check_stripe_caps(machine, &normalize, &global_rounds);
         Self::generate(recursion_shape_config, reduce_batch_size)
-            .chain(Self::generate_normalize(machine))
-            .chain(Self::generate_global_rounds(machine))
+            .chain(normalize)
+            .chain(global_rounds)
+    }
+
+    /// The most stripes a core proof of any enumerated normalize or
+    /// global-round shape batches: preprocessed, global and main rounds of a
+    /// normalize shape (the key of [`Self::normalize_class`]), the rounds of a
+    /// global-round shape.
+    pub fn max_core_stripes(
+        machine: &CoreMachine,
+        normalize: &[Self],
+        global_rounds: &[Self],
+    ) -> usize {
+        let normalize_max = normalize
+            .iter()
+            .filter_map(|shape| match shape {
+                Self::Normalize(os) => {
+                    let (_, prep, global, main) = Self::normalize_class(machine, &os.inner);
+                    Some(prep + global + main)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let global_max = global_rounds
+            .iter()
+            .filter_map(|shape| match shape {
+                Self::GlobalRound(shape) => Some(shape.rounds * shape.blocks),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        normalize_max.max(global_max)
+    }
+
+    /// Panic when an enumerated shape batches more stripes than the
+    /// soundness validators charge: the batching term of each WHIR schedule is
+    /// solved at an assumed stripe count (`CORE_MAX_STRIPES`,
+    /// `COMPRESS_MAX_STRIPES`), and the stripe count of a proof is a function
+    /// of its committed round areas, so the shape set is what bounds it.  The
+    /// native verifier rejects a proof past the cap
+    /// (`zkm_pcs::whir::jagged::check_stripe_cap`).
+    ///
+    /// Core shapes (normalize and global round) must fit
+    /// [`zkm_pcs::whir::jagged::CORE_MAX_STRIPES`]; every pin class of a
+    /// recursion node must too, and the root class, the only one the published
+    /// compress proof commits under, must fit `COMPRESS_MAX_STRIPES`.
+    pub fn check_stripe_caps(machine: &CoreMachine, normalize: &[Self], global_rounds: &[Self]) {
+        use zkm_pcs::whir::jagged::{COMPRESS_MAX_STRIPES, CORE_MAX_STRIPES};
+        let core = Self::max_core_stripes(machine, normalize, global_rounds);
+        tracing::info!("max stripes: core shapes {core} of {CORE_MAX_STRIPES}");
+        assert!(
+            core <= CORE_MAX_STRIPES,
+            "an enumerated core shape batches {core} stripes, past the {CORE_MAX_STRIPES} its \
+             batching term is charged at"
+        );
+        let stripes = |pins: zkm_pcs::jagged::RecursionPins| {
+            (pins.prep.area + pins.main.area) >> zkm_pcs::stacked_shapes::consts::LOG_STACKING_HEIGHT
+        };
+        for (class, pins) in zkm_pcs::jagged::RECURSION_PIN_CLASSES.iter().enumerate() {
+            assert!(
+                stripes(*pins) <= CORE_MAX_STRIPES,
+                "recursion pin class {class} batches {} stripes, past {CORE_MAX_STRIPES}",
+                stripes(*pins)
+            );
+        }
+        let root = stripes(zkm_pcs::jagged::RecursionPins::class(
+            zkm_pcs::jagged::RecursionPins::ROOT_CLASS,
+        ));
+        assert!(
+            root <= COMPRESS_MAX_STRIPES,
+            "the root class batches {root} stripes, past the {COMPRESS_MAX_STRIPES} the compress \
+             schedule is charged at"
+        );
     }
 
     /// The global-round (leaf) shapes: every global proof a prover makes

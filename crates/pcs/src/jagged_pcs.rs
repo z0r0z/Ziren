@@ -1204,6 +1204,14 @@ pub mod jagged {
         if bundle.commit.log_stacking_height != DEFAULT_LOG_STACKING_HEIGHT {
             return false;
         }
+        if let Err(why) = crate::whir::jagged::check_stripe_cap(
+            profile,
+            DEFAULT_LOG_STACKING_HEIGHT as usize,
+            preceding_rounds.iter().map(|(_, area)| *area).chain([bundle.commit.area]),
+        ) {
+            tracing::warn!("[jagged verify] {why}");
+            return false;
+        }
         let config = crate::whir::jagged::whir_config_for_profile(
             profile,
             DEFAULT_LOG_STACKING_HEIGHT as usize,
@@ -2073,6 +2081,53 @@ mod test {
         assert!(
             !verify_with(&main.commit.original_commitment),
             "a substituted preceding root must be rejected"
+        );
+    }
+
+    /// The verifier rejects a bundle whose rounds batch more stripes than the
+    /// profile's batching term is charged at, before it reads the opening: the
+    /// honest bundle verifies, and the same bundle with a preceding round
+    /// claiming `CORE_MAX_STRIPES` more stripes does not.
+    #[test]
+    fn verifier_rejects_more_stripes_than_the_profile_cap() {
+        use crate::jagged_pcs::jagged::verify_jagged_no_observe_with_profile;
+        use crate::whir::jagged::{WhirProfile, CORE_MAX_STRIPES};
+        const STRIPE: usize = 1usize << DEFAULT_LOG_STACKING_HEIGHT;
+
+        let prep_traces = mk_named_shard("prep", &[(4, 16), (2, 8)], 0x7A66_ED01);
+        let main_traces = mk_named_shard("main", &[(16, 1 << 17)], 0x7A66_ED02);
+        let z_row = mk_z_row(0x7A66_ED03);
+        let prep_views = as_chip_views(&prep_traces);
+        let main_views = as_chip_views(&main_traces);
+        let (prep, main) = commit_two(
+            &prep_views,
+            &main_views,
+            Some(crate::jagged::AreaPin { area: STRIPE, pad_columns: 16 }),
+        );
+        let bundle = prove_two(&prep_views, &main_views, &prep, &main, &z_row, None);
+        let widths: Vec<usize> =
+            prep_traces.iter().chain(main_traces.iter()).map(|(_, t)| t.width).collect();
+        let (chip_infos, r_row_v, z_row_v) =
+            build_jagged_verify_inputs(&bundle.packing, &widths, &z_row);
+        let verify_with_prep_area = |area: usize| {
+            let mut v_chal = build_challenger();
+            v_chal.observe(prep.commit.original_commitment.clone());
+            v_chal.observe(main.commit.original_commitment.clone());
+            verify_jagged_no_observe_with_profile(
+                &chip_infos,
+                &r_row_v,
+                &z_row_v,
+                &[(prep.commit.original_commitment.clone(), area)],
+                &bundle,
+                &bundle.y_per_chip,
+                &mut v_chal,
+                WhirProfile::Core,
+            )
+        };
+        assert!(verify_with_prep_area(prep.prover_data.area), "the honest bundle verifies");
+        assert!(
+            !verify_with_prep_area(prep.prover_data.area + CORE_MAX_STRIPES * STRIPE),
+            "a bundle past the stripe cap must be rejected"
         );
     }
 

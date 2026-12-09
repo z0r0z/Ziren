@@ -836,6 +836,28 @@ where
         let mmcs = <SC as crate::WhirRing>::whir_mmcs();
         let config =
             <SC as crate::WhirRing>::whir_config(bundle.commit.log_stacking_height as usize);
+        let outer_preceding = bundle
+            .preceding_commits
+            .iter()
+            .enumerate()
+            .map(|(r, c)| {
+                let real: usize = bundle
+                    .packing
+                    .round_counts
+                    .get(r)
+                    .map(|round| round.iter().map(|(h, w)| h * w).sum())
+                    .unwrap_or(0);
+                let pad: usize =
+                    bundle.packing.padding_heights.get(r).map(|p| p.iter().sum()).unwrap_or(0);
+                (c.clone(), real + pad)
+            })
+            .collect::<Vec<_>>();
+        crate::whir::jagged::check_stripe_cap(
+            <SC as crate::WhirRing>::WHIR_PROFILE,
+            bundle.commit.log_stacking_height as usize,
+            outer_preceding.iter().map(|(_, area)| *area).chain([bundle.commit.area]),
+        )
+        .map_err(JaggedShardVerifyError::JaggedPcs)?;
         let ok = verify_jagged_inner_generic::<SC::Challenger, <SC as crate::WhirRing>::WhirMmcs>(
             &chip_infos,
             &r_row_per_chip,
@@ -845,22 +867,7 @@ where
             mmcs,
             true,
             config,
-            &bundle
-                .preceding_commits
-                .iter()
-                .enumerate()
-                .map(|(r, c)| {
-                    let real: usize = bundle
-                        .packing
-                        .round_counts
-                        .get(r)
-                        .map(|round| round.iter().map(|(h, w)| h * w).sum())
-                        .unwrap_or(0);
-                    let pad: usize =
-                        bundle.packing.padding_heights.get(r).map(|p| p.iter().sum()).unwrap_or(0);
-                    (c.clone(), real + pad)
-                })
-                .collect::<Vec<_>>(),
+            &outer_preceding,
             &opened_main,
         );
         return if ok {

@@ -55,7 +55,7 @@ pub fn lookup_raw_bits(num_lookups: usize, log_rows: usize, num_columns: usize) 
         * (<crate::jagged_pcs::JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
     let field = log_field.exp2();
     let rows = (log_rows as f64).exp2();
-    let r = (num_columns as f64).log2().max(1.0);
+    let r = (num_columns as f64).log2().ceil().max(1.0);
     let m = ((num_lookups + 1) as f64).log2().ceil();
     let n = log_rows as f64 + m;
     let reduction = ((num_lookups as f64 + 1.0) * rows - 1.0) * r / (field - rows);
@@ -806,9 +806,9 @@ mod tests {
         let core = lookup_raw_bits(23_264, 22, 108);
         let compress = lookup_raw_bits(78, 20, 7);
         let wrap = lookup_raw_bits(66, 20, 7);
-        assert!((115.6..115.8).contains(&core), "core {core}");
+        assert!((115.5..115.7).contains(&core), "core {core}");
         assert!((127.0..127.3).contains(&compress), "compress {compress}");
-        assert!((127.3..127.5).contains(&wrap), "wrap {wrap}");
+        assert!((127.2..127.4).contains(&wrap), "wrap {wrap}");
         assert!(core + GKR_GRINDING_BITS as f64 >= 128.0 + 9.0, "the grind leaves the core machine 9 bits over 128");
         // Over p^4 the same formula is the 84 the comment used to carry.
         let p4 = 4.0 * (<crate::jagged_pcs::JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
