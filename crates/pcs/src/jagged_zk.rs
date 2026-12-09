@@ -293,11 +293,17 @@ pub fn zk_whir_capture_take() -> Option<alloc::boxed::Box<dyn core::any::Any>> {
 
 #[allow(clippy::too_many_arguments)]
 /// Stage dumps for the EVM verifier's differential tests: `ZK_STAGES=<dir>` writes one JSON file per stage
-/// (extension elements as five canonical base coordinates). Off unless the variable is set.
+/// (extension elements as five canonical base coordinates). The dump holds the
+/// stage's challenges and openings, so it exists only in a build that enables
+/// `zk-test-hooks` (or in this crate's own tests); a shipped build ignores the
+/// variable instead of writing a proof's internals to disk.
 pub fn zk_stage_dump(name: &str, body: alloc::string::String) {
+    #[cfg(any(test, feature = "zk-test-hooks"))]
     if let Some(dir) = std::env::var_os("ZK_STAGES") {
         let _ = std::fs::write(std::path::Path::new(&dir).join(alloc::format!("{name}.json")), body);
     }
+    #[cfg(not(any(test, feature = "zk-test-hooks")))]
+    let _ = (name, body);
 }
 
 /// The transcript log's stage marker (`ZK_TLOG`).

@@ -73,10 +73,7 @@ pub fn outer_fri_config() -> FriParameters<OuterChallengeMmcs> {
     let num_queries = if zkm_dev_mode() {
         1
     } else {
-        match std::env::var("FRI_QUERIES") {
-            Ok(value) => value.parse().unwrap(),
-            Err(_) => 21,
-        }
+        zkm_pcs::params::fri_queries(21)
     };
     FriParameters {
         log_blowup: 4,
