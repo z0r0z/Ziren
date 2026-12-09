@@ -684,3 +684,18 @@ I could not read the paper (see §9).
   §3 shows why that is sound under (S1) and (S2).
   Have someone who has the paper confirm that reading.
 - **The code.** `crates/pcs/src/whir/zk.rs`, `sumcheck.rs`, `compact_params.rs`, `jagged.rs` (schedule helpers), `crates/pcs/src/zk_budget.rs`, `zk_mask.rs`, `zk_rng.rs`.
+
+## 10. Status after the fixes (zkfix branch)
+
+- **F1 fixed** with option (b) of §6.4: `zk_stages` adds one pad row whenever `aux * width` is a power of two.
+  Stage 3 now has `aux = 5` (`aux_len = 80`), 18 seeds, 17 final queries and a 55-coefficient final polynomial (before: 4, 17, 16, 53); its rate moves from `2^-13.272` to `2^-13.219`.
+  Stages 0 to 2 are unchanged.
+  T3 is now the ordinary test `every_ood_sample_separates_main_from_aux`, plus `no_stage_has_a_power_of_two_aux_block` for every shipped stage.
+  The key string is `ziren-zk-compact-shrink-key-v2`.
+- **F2 fixed** with a grind BEFORE `γ⋆` (`final_mix_pow_bits`, 23 bits at the shipped schedule, the last entry of `folding_pow`).
+  A grind after `γ⋆` is known cannot price the event that `γ⋆` is bad (the existing final grind sits after `D` and prices the queries only).
+  The proximity-gap term of the last oracle is 107.66 bits at the new geometry (107.58 at the old one, which is the review's figure); 107 + 23 = 130 >= 129.5.
+  `ZkBudget::final_mix_bits` carries the term and `violations()` checks it; the ignored test became `the_final_mix_meets_the_target`.
+  `ZkErrors` still counts only the Schwartz-Zippel unit of `γ⋆`.
+- **F3**: `ood_pad_weight_matrix_has_full_rank` (rank of the pad weights of the OOD samples at the shipped geometry) and `each_randomness_family_hides_on_its_own` (hooks `whir_off`: seeds, stage masks, pads, mask row).
+- **F4**: `zk_stages` asserts `ZkBudget::stage_violations` (seeds against queries, mask revealed against coefficients, pad against OOD samples) for the prover, the verifier and the circuit.
