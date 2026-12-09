@@ -51,3 +51,21 @@ pub fn env_f64(name: &str, default: f64) -> f64 {
         default
     }
 }
+
+/// The query count of a legacy FRI configuration: `FRI_QUERIES` when it is
+/// set, else `default`.
+///
+/// A value that is not a positive integer is a configuration error and stops
+/// the process with a message, instead of the bare `unwrap` panic it was or a
+/// silent fall back to the default.  Zero queries prove nothing, so it is
+/// refused.  These FRI rings are not the production jagged-WHIR transcript;
+/// the override exists for fast tests (`FRI_QUERIES=1`).
+pub fn fri_queries(default: usize) -> usize {
+    match std::env::var("FRI_QUERIES") {
+        Err(_) => default,
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => panic!("FRI_QUERIES must be a positive integer, got {v:?}"),
+        },
+    }
+}

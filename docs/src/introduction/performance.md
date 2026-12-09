@@ -1,6 +1,6 @@
 # Performance
 
-Ziren 2.1 proves with at least 128 bits of soundness for every component of every proof stage (see [STARK Protocol](../design/stark.md)). It proved live Ethereum mainnet blocks with the Reth guest in a mean of **5.38 s per block on four RTX 5090 GPUs** and **8.76 s on two**, and Geth blocks of 1.20 G cycles in 18.6 s on four. Its compressed proof is **270,477 bytes (264 KiB)** for every program. The workloads and measurement conditions are detailed below.
+Ziren 2.1 proves with at least 128 bits of soundness for every component of every proof stage, counting each component's proof of work, and at least 112 bits for every query phase and folding step without it (see [STARK Protocol](../design/stark.md)). It proved live Ethereum mainnet blocks with the Reth guest in a mean of **5.38 s per block on four RTX 5090 GPUs** and **8.76 s on two**, and Geth blocks of 1.20 G cycles in 18.6 s on four. Its compressed proof is **270,477 bytes (264 KiB)** for every program. The workloads and measurement conditions are detailed below.
 
 ## Metrics
 

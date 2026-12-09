@@ -21,13 +21,47 @@
 /// LogUp-GKR argument. The prover grinds
 /// for a witness that, once absorbed, makes the challenger emit
 /// `gkr_grinding_bits()` leading zero bits; the verifier re-checks the witness
-/// before sampling any GKR challenge.  The LogUp-GKR term scores 84 bits with
-/// no grind and the grind is the only parameter that raises it -- queries cannot buy it --
-/// so it carries the whole distance to the per-component target: 16 bits put
-/// the term at 100, which is the minimum-component convention, and 22 put it at
-/// 106, which is what a union above 100 needs.
+/// before sampling any GKR challenge.
+///
+/// What the grind sits on is [`lookup_raw_bits`], the error of the argument
+/// before any grind, from LogUp-GKR (eprint 2023/1284) Propositions 1 and 2.
+/// For the core machine at its fixed `2^22` row cube, with the census's 23,264
+/// interactions of at most 108 fingerprinted columns and `|EF| = p^5`, it is
+/// 115.7 bits; the 22-bit grind lifts it to 137.7.  (A figure of 84 bits that
+/// this comment used to carry is what the same formula gives over a degree-4
+/// extension, `p^4`, 124.0 - 39.3 = 84.7; the extension is degree 5 and has
+/// been.)  The compress and wrap machines (78 and 66 interactions, 7 columns,
+/// a `2^20` cube) are at 127.2 and 127.4 raw bits.  The grind is the only
+/// parameter that raises the term -- queries cannot buy it -- so the core
+/// machine needs 13 bits to reach 128 and the 22 shipped leave 9.7 above it.
 /// The protocol's LogUp-GKR grinding bits: a verifier key's constant.
 pub const GKR_GRINDING_BITS: usize = 22;
+
+/// Bits of soundness of the LogUp-GKR lookup argument before any grinding, for
+/// `num_lookups` interactions (the paper's `M`: sends plus receives, each one
+/// a column of the fractional sum), a cube of `2^log_rows` rows and tuples of
+/// `num_columns` fingerprinted values, over the challenge field.
+///
+/// Proposition 2 of the paper bounds the reduction of the lookup identity to
+/// the fractional sum by `((M + 1) 2^n - 1) / (|F| - |H|)` and Proposition 1
+/// the GKR run over `n + m` variables, `m = ceil(log2(M + 1))`, by
+/// `n'(3n' + 1) / (2|F|)` with `n' = n + m` (degree-3 sumchecks, `2(n' - 1) + 1`
+/// batching challenges).  The first term is multiplied by `log2` of the number
+/// of columns, the degree in the fingerprint seed of the multilinear column
+/// compression (the soundcalc model's `R`, one for a single column).  Returns
+/// the bits of the sum of the two.
+pub fn lookup_raw_bits(num_lookups: usize, log_rows: usize, num_columns: usize) -> f64 {
+    let log_field = crate::air::EXTENSION_DEGREE as f64
+        * (<crate::jagged_pcs::JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
+    let field = log_field.exp2();
+    let rows = (log_rows as f64).exp2();
+    let r = (num_columns as f64).log2().max(1.0);
+    let m = ((num_lookups + 1) as f64).log2().ceil();
+    let n = log_rows as f64 + m;
+    let reduction = ((num_lookups as f64 + 1.0) * rows - 1.0) * r / (field - rows);
+    let gkr = n * (3.0 * n + 1.0) / (2.0 * field);
+    -(reduction + gkr).log2()
+}
 
 pub fn gkr_grinding_bits() -> usize {
     #[cfg(all(feature = "zk", any(test, feature = "zk-test-hooks")))]
@@ -53,8 +87,22 @@ pub fn gkr_grinding_bits() -> usize {
 /// global lookup of every shard, so its error grows with the execution's global
 /// lookups rather than one shard's.
 pub fn global_grinding_bits() -> usize {
-    crate::params::env_usize("ZIREN_GLOBAL_GRINDING_BITS", 22)
+    // Like `gkr_grinding_bits`: the environment moves it only in tests.  The
+    // recursion programs fix the bits in their verifying keys, so a production
+    // process whose environment disagreed with its keys would diverge from them
+    // instead of failing at a check that names the cause.
+    #[cfg(test)]
+    {
+        crate::params::env_usize("ZIREN_GLOBAL_GRINDING_BITS", GLOBAL_GRINDING_BITS)
+    }
+    #[cfg(not(test))]
+    {
+        GLOBAL_GRINDING_BITS
+    }
 }
+
+/// The cross-shard challenge's grinding bits: a verifier key's constant.
+pub const GLOBAL_GRINDING_BITS: usize = 22;
 
 use p3_challenger::GrindingChallenger;
 
@@ -746,5 +794,26 @@ mod tests {
         let na: JaggedVal = a.sample();
         let nb: JaggedVal = b.sample();
         assert_eq!(na, nb, "the post-grind challenger state must be reproducible");
+    }
+
+    /// The census figures (`soundcalc_params`) of the three machines and what
+    /// the paper's bound gives for them: the core machine is 115.7 raw bits,
+    /// below the 128 target by 12.3, which the 22-bit grind more than covers;
+    /// the recursion machines are at about 127.  The quartic-extension figure
+    /// the old comment gave as 84 is 84.7 by the same formula.
+    #[test]
+    fn lookup_term_matches_the_paper_bound_at_the_census_sizes() {
+        let core = lookup_raw_bits(23_264, 22, 108);
+        let compress = lookup_raw_bits(78, 20, 7);
+        let wrap = lookup_raw_bits(66, 20, 7);
+        assert!((115.6..115.8).contains(&core), "core {core}");
+        assert!((127.0..127.3).contains(&compress), "compress {compress}");
+        assert!((127.3..127.5).contains(&wrap), "wrap {wrap}");
+        assert!(core + GKR_GRINDING_BITS as f64 >= 128.0 + 9.0, "the grind leaves the core machine 9 bits over 128");
+        // Over p^4 the same formula is the 84 the comment used to carry.
+        let p4 = 4.0 * (<crate::jagged_pcs::JaggedVal as p3_field::PrimeField64>::ORDER_U64 as f64).log2();
+        let r = 108f64.log2();
+        let quartic = p4 - (23_265.0 * 2f64.powi(22) * r).log2();
+        assert!((84.0..85.0).contains(&quartic), "{quartic}");
     }
 }
