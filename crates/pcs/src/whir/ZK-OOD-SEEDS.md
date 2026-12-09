@@ -697,5 +697,57 @@ I could not read the paper (see §9).
   The proximity-gap term of the last oracle is 107.66 bits at the new geometry (107.58 at the old one, which is the review's figure); 107 + 23 = 130 >= 129.5.
   `ZkBudget::final_mix_bits` carries the term and `violations()` checks it; the ignored test became `the_final_mix_meets_the_target`.
   `ZkErrors` still counts only the Schwartz-Zippel unit of `γ⋆`.
-- **F3**: `ood_pad_weight_matrix_has_full_rank` (rank of the pad weights of the OOD samples at the shipped geometry) and `each_randomness_family_hides_on_its_own` (hooks `whir_off`: seeds, stage masks, pads, mask row).
+- **F3**: `ood_pad_weight_matrix_has_full_rank` (rank of the pad weights of the OOD samples at the shipped geometry) and `each_randomness_family_is_wired_into_the_transcript` (renamed: it shows wiring, not hiding; hooks `whir_off`: seeds, stage masks, pads, mask row).
 - **F4**: `zk_stages` asserts `ZkBudget::stage_violations` (seeds against queries, mask revealed against coefficients, pad against OOD samples) for the prover, the verifier and the circuit.
+
+## 11. The next stage's fresh mask stays in the OOD projection: the joint invariant
+
+**The mismatch is real, and is a theorem-mapping gap, not a leak.**
+In the code `next_message` puts the next stage's fresh mask coordinates in the first `2*width` cells of its auxiliary block and the OOD answer weighs every auxiliary cell (`eq(pt_aux)` over all `aux_len` cells), so an answer is a linear functional of the fresh mask.
+CFW26 Construction 11.1 eq (14) evaluates the message only, with the mask and seeds as separate encoding randomness, and Lemma 9.10's fresh-output argument relies on that.
+Three reviews flagged it; the first response judged the alternative projection "not worth building".
+Decision (z, from the proof team's answer, FREEZE-FOLLOWUP.md section 3): keep the projection as it is (the fresh mask stays inside it, the row seeds stay outside) and prove the joint invariant directly.
+Option A (exclude the mask, two pad cells through an independently sampled invertible `2x2` matrix) was built and run in an earlier pass and is not part of this change; the prototype diff is kept outside the repository.
+Why not: a FIXED invertible pad matrix is not a zero-evader replacement (a constant main difference `c` is cancelled for every challenge by the pad difference `-P^-1 (c, c)`), and a matrix sampled by rejection makes the transcript length variable; a rejection-free `L*U` matrix works but changes the prover, the verifier and the circuit for a property the joint argument already gives.
+
+**Checked against our code** (shipped geometry: width 16, `k = 4`, `o = 2`, pads of 16, 16 and 20 cells at stages 1 to 3).
+For one code switch into stage `s` and the masked sumcheck that follows it, fix the incoming folded message, the OOD points, the earlier query indices, the batching coins and `gamma`.
+Let `sigma` be the `2(k+1)` independent mask coordinates (`random_sigma`; the mask cells are `mask_rows(sigma)`, a linear image), `p` the `d` fresh pad cells (`d >= o`), `z` the fresh row seeds.
+
+- OOD vector: `Y = B*sigma + A*p + a`.
+  `B` is `eq(pt_aux)` on the mask cells composed with `mask_rows`; `A` is `eq(pt_aux)` on the pad cells, an `o x d` matrix; `a` collects the incoming message.
+  The answers carry no weight on `z` (the seeds sit before the main block and are not in the projection).
+  Confirmed.
+- Sumcheck: `weight = eps*real + mask_weights`, `mask_weights` (weights `1` and `popcount(b)` on the mask cells) is independent of `eps`, and `real` (`next_real`) holds `rho^j * (eq main, eq aux)` of the OOD samples on the aux block, hence weight on the mask cells and the pad, plus the carried and STIR terms on old information.
+  Neither weight touches `z` (`next_real` is zero on the seed block, `add_mask_weights` writes only the aux block).
+  The free coordinates `T` are the mask sum `mu_tilde` and the `c0`, `c2` of each of the `k` rounds: `2k + 1`; `c1` follows from the running claim `mu_tilde + eps*target` whose `target` is public given `Y`, the queries and the coins (`verify_zk_whir_rounds`: `claim = mu_tilde + eps * target`).
+  So `T = L*sigma + eps*(D*sigma + E*p + b)`, where the mask-sum row has no `eps` term.
+  Confirmed, and `2k + 1 = 9 <= 2(k+1) = 10 = mask_coefficients` is the same count `structural_counts` enforces (`mask_revealed <= mask_coefficients`).
+- `L` has rank `2k + 1` for every `gamma` (CFW26 Lemma 6.2 for the structured mask; the toy-field exhaustive check in the earlier reproduction is the same fact).
+- `J(eps) = [[B, A], [L + eps*D, eps*E]]`.
+  Take `o` pad columns where `A` has full rank (the pad-rank event) and `2k + 1` sigma columns where `L` has full rank.
+  At `eps = 0` that minor is `[[B_s, A_p], [L_s, 0]]`, block triangular, determinant `+- det(A_p) det(L_s) != 0`.
+  Only the `2k` coefficient rows depend on `eps`, so `det J` is a nonzero polynomial in `eps` of degree `<= 2k` and `Pr_eps[rank J < o + 2k + 1] <= 2k/|E|`.
+  Confirmed.
+- On the full-rank event `(Y, T)` is uniform on `E^(o+2k+1)` for every incoming message (the shifts do not change that), a JOINT statement; the later folded outputs and queries are simulated after replacing `(Y, T)` by uniform coordinates, as in CFW26's round-by-round HVZK composition.
+
+**One number to correct.**
+The proof team's total `74/|E|` adds `50/|E|` (pad rank) to `24/|E|`.
+The pad-rank bound is `o*v` summed over the stages with `v` the auxiliary variable count: after F1 the counts are `11, 8, 7` (aux blocks of 1120, 144 and 80 cells), so `2*(11+8+7) = 52`, not `50` (50 is the pre-F1 `64`-cell stage 3 with `v = 6`).
+The sufficient local interactive loss is `52 + 3*2k = 52 + 24 = 76` over `|E|`, about `2^-148.8` at `|E| = p^5`.
+
+**Finite-instance support** (`privacy_tests.rs`, unit tests, not proofs):
+`the_code_switch_and_following_sumcheck_have_full_joint_rank` builds `J(eps)` for each transition at the toy four-stage geometry and checks rank `o + 2k + 1` at random `eps` and at `eps = 0`;
+`the_disclosed_view_hides_witness_differences` checks the whole disclosed linear view (mask claims, every sumcheck message, OOD answers, opened rows, final vector) at fixed challenges: `A*(w - w')` lies in `im(B)` for every same-statement witness difference;
+`the_privacy_check_fails_without_each_randomness_family` shows the check has power (seeds, stage masks, mask row off: it fails).
+Switching the pads off does not fail the whole-view check at this geometry: carried masks and carried seeds keep spare dimensions that also cover two answers.
+
+**What is proved here, in the ideal-randomness interactive hybrid.**
+With every random object an independent uniform extension element, the verifier's challenges independent and uniform, and each code switch plus following sumcheck as above: the joint view of the switch (OOD answers, the sumcheck's free coordinates) is uniform on the pad-rank and `det J` good events, at the losses `52/|E|` and `24/|E|`.
+
+**What is not proved.**
+The PRG expansion of the prover's randomness (`StdRng` seeded from OS entropy; a quantum-secure PRG hybrid is needed).
+Merkle commitment hiding and opening simulation, and QROM extraction/simulation of the compiled protocol (the hash-based commitments are the compilation step's job).
+Fiat-Shamir: the bounds average over independent verifier coins; the concrete transcript derives them by hashing, and the transfer needs the compilation theorem, not the Schwartz-Zippel step above.
+Stage 0's stripe batching and base-field cells, the final-mask simulator's composition with this lemma, rejected-transcript retries, and the soundness side (the list-decoding step uses the OOD answers as they are, with the mask inside the projection, as CFW's Lemma 9.10 does not cover).
+The key tags stay `v1` for both rings; the transcript is unchanged by this section.

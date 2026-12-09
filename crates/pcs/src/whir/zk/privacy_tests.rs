@@ -59,8 +59,11 @@ struct Live {
     masks: bool,
     pads: bool,
     mask_row: bool,
+    /// The input oracle's random cells past its mask coordinates (the shard's
+    /// mask region), carried into every later stage.
+    region: bool,
 }
-const ALL: Live = Live { seeds: true, masks: true, pads: true, mask_row: true };
+const ALL: Live = Live { seeds: true, masks: true, pads: true, mask_row: true, region: true };
 
 struct Builder {
     next: usize,
@@ -122,7 +125,19 @@ fn leaf_rows(msg: &[Lin], width: usize, x: EF) -> Vec<Lin> {
         .collect()
 }
 
+#[derive(Clone, Default)]
+struct Tags {
+    /// This stage's OOD answers (round `s - 1`'s), as rows of the view.
+    ood_rows: Vec<usize>,
+    /// The stage's mask sum and the `c0`, `c2` of each fold round.
+    t_rows: Vec<usize>,
+    /// Columns of the stage's fresh mask coordinates and fresh pad.
+    sigma: core::ops::Range<usize>,
+    pad: core::ops::Range<usize>,
+}
+
 struct Model {
+    tags: Vec<Tags>,
     /// The view, one linear form per disclosed scalar.
     view: Vec<Lin>,
     /// Unknowns `0..witness` are the witness; the rest are randomness.
@@ -133,12 +148,13 @@ struct Model {
 
 /// The disclosed view of the prover's loop (`open_zk_whir_rounds`) at the
 /// public challenges drawn from `seed`, mirrored over linear forms.
-fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
+fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live, eps_zero: bool) -> Model {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut pubr = |n: usize| -> Vec<EF> { random_ef(&mut rng, n) };
     let stages = zk_stages(cfg, lsh);
     let n = stages.len();
     let mut b = Builder { next: 0, view: Vec::new() };
+    let mut tags = alloc::vec![Tags::default(); n];
 
     // Stage 0: seeds | main (the witness) | aux (mask coordinates, then
     // random cells).
@@ -161,7 +177,7 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
     }
     msg.truncate(msg.len() - 2 * w0);
     msg.extend(ordered);
-    msg.extend(b.fresh_vec(s0.aux_len() - 2 * w0, true));
+    msg.extend(b.fresh_vec(s0.aux_len() - 2 * w0, live.region));
     assert_eq!(msg.len(), s0.len());
 
     let mut real = alloc::vec![EF::ZERO; s0.len()];
@@ -174,8 +190,9 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
         let mut mw = alloc::vec![EF::ZERO; stage.aux_len()];
         add_mask_weights(&mut mw, &stage, false);
         let mu_tilde = combo(&mw, &msg[stage.aux_offset()..]);
+        tags[s].t_rows.push(b.view.len());
         b.show(mu_tilde);
-        let eps = pubr(1)[0];
+        let eps = if eps_zero { pubr(1)[0] * EF::ZERO } else { pubr(1)[0] };
         let mut weight: Vec<EF> = real.iter().map(|&x| x * eps).collect();
         for (x, &m) in weight[stage.aux_offset()..].iter_mut().zip(&mw) {
             *x += m;
@@ -196,8 +213,10 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
             let mut c1 = claimed.clone();
             axpy(&mut c1, -EF::from_u32(2), &c0);
             axpy(&mut c1, -EF::ONE, &c2);
+            tags[s].t_rows.push(b.view.len());
             b.show(c0.clone());
             b.show(c1.clone());
+            tags[s].t_rows.push(b.view.len());
             b.show(c2.clone());
             let r = pubr(1)[0];
             claimed = c0.clone();
@@ -239,7 +258,9 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
         let next = stages[s + 1];
         let mut nmsg = b.fresh_vec(next.main_offset(), live.seeds);
         nmsg.extend(folded[stage.seeds..stage.seeds + stage.main].iter().cloned());
+        let sigma_start = b.next;
         let sig = mask_rows_lin(&sigma_lin(&mut b, next.width, live.masks));
+        let sigma_range = sigma_start..b.next;
         let mut aux = alloc::vec![Lin::new(); next.aux_len()];
         for bb in 0..next.width {
             aux[bb] = sig[bb][0].clone();
@@ -253,6 +274,8 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
             aux[carried + stage.aux + i] = v.clone();
         }
         let pad = next.aux_len() - carried - next.carried;
+        let pad_start = b.next;
+        let pad_range = pad_start..pad_start + pad;
         for (i, v) in b.fresh_vec(pad, live.pads).into_iter().enumerate() {
             aux[carried + next.carried + i] = v;
         }
@@ -262,15 +285,20 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
         let next_main = &nmsg[next.main_offset()..next.aux_offset()];
         let next_aux = &nmsg[next.aux_offset()..];
         let mut ood = Vec::new();
+        let mut ood_rows = Vec::new();
         for _ in 0..round.ood_samples {
             let pt = pubr(next.main_vars());
             let pt_aux = pubr(next.aux_vars());
             let aux_w = ood_aux_weights(&next, &pt_aux);
             let mut ans = combo(&eq_lsb(&pt), next_main);
             axpy(&mut ans, EF::ONE, &combo(&aux_w, next_aux));
+            ood_rows.push(b.view.len());
             b.show(ans);
             ood.push((pt, aux_w));
         }
+        tags[s + 1].ood_rows = ood_rows;
+        tags[s + 1].sigma = sigma_range;
+        tags[s + 1].pad = pad_range;
         let xs = pubr(round.num_queries);
         for &x in &xs {
             for row in leaf_rows(&msg, stage.width, x) {
@@ -303,7 +331,7 @@ fn model(cfg: &WhirConfig, lsh: usize, seed: u64, live: Live) -> Model {
         msg = nmsg;
         real = nreal;
     }
-    Model { view: b.view, witness: s0.main_len(), unknowns: b.next, real0 }
+    Model { tags, view: b.view, witness: s0.main_len(), unknowns: b.next, real0 }
 }
 
 fn pubr_pows(x: EF, n: usize) -> Vec<EF> {
@@ -318,7 +346,7 @@ fn pubr_pows(x: EF, n: usize) -> Vec<EF> {
 }
 
 /// The OOD answer's weights on a stage's auxiliary block: the production
-/// projection (every auxiliary cell).
+/// projection (every auxiliary cell, the fresh mask coordinates included).
 fn ood_aux_weights(next: &ZkStage, pt_aux: &[EF]) -> Vec<EF> {
     eq_lsb(pt_aux)[..next.aux_len()].to_vec()
 }
@@ -391,17 +419,19 @@ pub(super) fn privacy_config() -> (WhirConfig, usize) {
 fn the_disclosed_view_hides_witness_differences() {
     let (cfg, lsh) = privacy_config();
     for seed in 0..3 {
-        let m = model(&cfg, lsh, 0x5eed + seed, ALL);
+        let m = model(&cfg, lsh, 0x5eed + seed, ALL, false);
         let (rb, rab) = ranks(&m);
         assert_eq!(rab, rb, "seed {seed}: the view leaks a witness difference (rank B {rb}, rank [B|AK] {rab})");
     }
 }
 
 /// The check has power: the seeds, the stage masks and the base case's mask
-/// row, switched off one at a time, make it fail.  (The pads are not in this
-/// list: with the whole auxiliary block in the OOD projection the fresh mask
-/// coordinates and the carried seeds also cover the OOD answers, so the view
-/// stays hiding without them at this geometry; see ZK-OOD-SEEDS.md.)
+/// row, switched off one at a time, make it fail.  The pads are NOT in this
+/// list, with the old whole-block projection or the message-only one: at this
+/// geometry the carried masks and carried seeds of the previous stage keep
+/// spare dimensions that also cover the two OOD answers (pads and the input
+/// region switched off together still pass), so the pad is margin here, not
+/// the only cover.
 #[test]
 fn the_privacy_check_fails_without_each_randomness_family() {
     let (cfg, lsh) = privacy_config();
@@ -410,8 +440,39 @@ fn the_privacy_check_fails_without_each_randomness_family() {
         ("stage masks", Live { masks: false, ..ALL }),
         ("mask row", Live { mask_row: false, ..ALL }),
     ] {
-        let m = model(&cfg, lsh, 0x5eed, live);
+        let m = model(&cfg, lsh, 0x5eed, live, false);
         let (rb, rab) = ranks(&m);
         assert!(rab > rb, "{name} off: the check should fail (rank B {rb}, [B|AK] {rab})");
+    }
+}
+
+/// FREEZE-FOLLOWUP section 3 (the joint-rank lemma), at the toy geometry: for
+/// each code switch into stage `s` and the masked sumcheck that follows it,
+/// the map from the stage's fresh `(sigma, pad)` to `(Y, T)` (its `o` OOD
+/// answers, its mask sum and the `c0`, `c2` of its `k` fold rounds) has full
+/// row rank `o + 2k + 1`: at a random `eps`, and at `eps = 0`, where the
+/// minor is block triangular (pad columns against `Y`, `sigma` columns
+/// against the mask-sum and coefficient rows).  The other columns only shift.
+/// This supports the lemma at the sampled challenges; it does not prove it.
+#[test]
+fn the_code_switch_and_following_sumcheck_have_full_joint_rank() {
+    let (cfg, lsh) = privacy_config();
+    for eps_zero in [false, true] {
+        for seed in 0..3 {
+            let m = model(&cfg, lsh, 0xa11 + seed, ALL, eps_zero);
+            for s in 1..m.tags.len() {
+                let tg = &m.tags[s];
+                let o = cfg.round_parameters[s - 1].ood_samples;
+                let k = cfg.round_parameters[s].folding_factor;
+                let rows: Vec<usize> = tg.ood_rows.iter().chain(&tg.t_rows).copied().collect();
+                assert_eq!(rows.len(), o + 2 * k + 1, "stage {s}");
+                let cols: Vec<usize> = tg.sigma.clone().chain(tg.pad.clone()).collect();
+                let j: Vec<Vec<EF>> = rows
+                    .iter()
+                    .map(|&r| cols.iter().map(|c| m.view[r].get(c).copied().unwrap_or(EF::ZERO)).collect())
+                    .collect();
+                assert_eq!(rank(j), o + 2 * k + 1, "stage {s}, eps zero {eps_zero}, seed {seed}");
+            }
+        }
     }
 }
