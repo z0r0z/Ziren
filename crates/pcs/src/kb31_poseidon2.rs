@@ -36,9 +36,11 @@ pub type InnerChallenger = DuplexChallenger<InnerVal, InnerPerm, 16, 8>;
 /// permutation (or its AIR).
 ///
 /// All `WIDTH` lanes of a compression input are payload, so there is no spare
-/// capacity lane for a domain tag.  The separation from leaf hashing and from
-/// the duplex (both return the raw permutation output) is the feed-forward
-/// itself: this is a different function of the same permutation.
+/// capacity lane for a domain tag.  The feed-forward makes this a different
+/// function from leaf hashing and from the duplex (both return the raw
+/// permutation output), which removes the inverse-permutation preimages and
+/// collisions of the raw form and gives a clear proof target.  It is NOT a
+/// proof of independent domains, and not a quantum extraction theorem.
 ///
 /// Every in-circuit and host copy must agree: see
 /// [`compress_digests`] (host), the recursion compiler's
