@@ -144,6 +144,14 @@ pub struct ZkStage {
 }
 
 impl ZkStage {
+    /// Uniform pad cells of this stage's auxiliary block after the row
+    /// rounding (`aux` rows of `width`, less the mask coordinates and the
+    /// carried entries): the cells that absorb the previous round's OOD
+    /// answers.  Meaningless for the input stage (`carried == 0`).
+    pub fn pad_cells(&self) -> usize {
+        (self.aux * self.width).saturating_sub(ZK_MASK_COORDS * self.width + self.carried)
+    }
+
     pub fn coefficients(&self) -> usize {
         self.seeds + self.main + self.aux
     }
@@ -210,6 +218,22 @@ pub fn zk_stages(config: &WhirConfig, lsh: usize) -> Vec<ZkStage> {
         "zk opening: the schedule breaks a hiding budget: {violations:?}"
     );
     stages
+}
+
+/// Prover side only (a hiding property, not a soundness one: the verifier does not check it).
+/// The first stage `s >= 1` whose pad cells, after row rounding, fall short of
+/// the OOD samples the previous round sends (each answer is one more evaluation
+/// of the committed oracle that a pad cell must absorb).
+pub(crate) fn stage_pad_shortfall(config: &WhirConfig, stages: &[ZkStage]) -> Option<&'static str> {
+    stages.iter().enumerate().skip(1).any(|(s, st)| st.pad_cells() < config.round_parameters[s - 1].ood_samples)
+        .then_some("a stage has fewer pad cells than OOD samples")
+}
+
+/// [`stage_pad_shortfall`] as a proving-time assertion.
+fn assert_stage_pads(config: &WhirConfig, stages: &[ZkStage]) {
+    if let Some(bad) = stage_pad_shortfall(config, stages) {
+        panic!("zk opening: {bad}");
+    }
 }
 
 /// [`zk_stages`] without the budget assertion (the budget itself reads it).
@@ -781,6 +805,7 @@ where
         "zk open: the stacked schedule carries its OOD in round constraints"
     );
     let stages = zk_stages(&config, lsh);
+    assert_stage_pads(&config, &stages);
     let n = stages.len();
     let (sp, bp) = eval_point.split_at(lsh);
     let layout = ZkLayout::new(rounds.iter().map(|r| r.area >> lsh).collect());

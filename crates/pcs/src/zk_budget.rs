@@ -73,6 +73,22 @@ pub fn effective_grind_bits(bits: usize) -> f64 {
     (p as f64 / accepted as f64).log2()
 }
 
+/// The column-opening budget, from a COUNT: `evaluations` is the number of
+/// extension-field evaluation points at which the verifier learns one main
+/// column (the LogUp-GKR point `zeta`, the zerocheck point `z*`, and any
+/// other opened copy), `random_rows` the trace's random rows.  Each
+/// evaluation reveals `EF_DIM` base coordinates, each random row absorbs one.
+pub fn column_evaluation_violations(evaluations: usize, random_rows: usize) -> Vec<String> {
+    if evaluations * EF_DIM <= random_rows {
+        Vec::new()
+    } else {
+        alloc::vec![alloc::format!(
+            "column coordinates: {} learned ({evaluations} evaluations), {random_rows} random rows",
+            evaluations * EF_DIM
+        )]
+    }
+}
+
 /// One stage's counts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StageBudget {
@@ -265,10 +281,7 @@ impl ZkBudget {
         for (s, st) in stages.iter().enumerate() {
             let k = st.width.trailing_zeros() as usize;
             let pad = (s > 0).then(|| {
-                (
-                    st.aux * st.width - ZK_MASK_COORDS * st.width - st.carried,
-                    config.round_parameters[s - 1].ood_samples,
-                )
+                (st.pad_cells(), config.round_parameters[s - 1].ood_samples)
             });
             structural_counts(
                 &mut check,
@@ -336,6 +349,14 @@ impl ZkBudget {
             ),
         );
         out
+    }
+
+    /// This budget with the number of evaluation points of a main column
+    /// COUNTED from a proof object instead of the constant
+    /// [`COLUMN_EVALUATIONS`].
+    pub fn with_column_evaluations(mut self, evaluations: usize) -> Self {
+        self.column_coordinates = evaluations * EF_DIM;
+        self
     }
 
     /// Whether every budget holds.
@@ -513,5 +534,50 @@ mod tests {
     fn field_bits_are_floored() {
         assert_eq!(EF_BITS, floor_bits(5));
         assert_eq!(floor_bits(8), 247);
+    }
+
+    /// Every stage's pad cells, after row rounding, cover the OOD samples
+    /// the previous round sends; the compact schedule's pads are 6/12/15
+    /// cells against 2 samples, and a schedule that sends more samples than
+    /// its pad is a violation.
+    #[test]
+    fn stage_pads_cover_the_ood_samples() {
+        let lsh = DEFAULT_LOG_STACKING_HEIGHT as usize;
+        let config = zk_compact_whir_config(lsh);
+        let stages = zk_stages_unchecked(&config, lsh);
+        let pads: Vec<usize> = stages.iter().skip(1).map(|st| st.pad_cells()).collect();
+        for (s, pad) in pads.iter().enumerate() {
+            assert!(*pad >= config.round_parameters[s].ood_samples, "stage {}: pad {pad}", s + 1);
+        }
+        assert!(ZkBudget::stage_violations(&config, lsh).is_empty(), "pads {pads:?}");
+        // a stage short of pad cells is visible to the guard (the schedule derives `aux` from the
+        // samples, so only a hand edit of the geometry can produce one)
+        let mut short = stages[1];
+        short.aux -= 1;
+        let mut shorted = stages.clone();
+        shorted[1] = short;
+        assert!(short.pad_cells() < config.round_parameters[0].ood_samples, "the short stage has pad {}", short.pad_cells());
+        assert!(crate::whir::zk::stage_pad_shortfall(&config, &shorted).is_some());
+        assert!(crate::whir::zk::stage_pad_shortfall(&config, &stages).is_none());
+                eprintln!("pad cells per stage {pads:?}, ood samples {:?}",
+            config.round_parameters.iter().map(|r| r.ood_samples).collect::<Vec<_>>());
+    }
+
+    /// A third evaluation of a column (an extra opening or linear claim)
+    /// exhausts the margin-0 pad and is reported by the counted check.
+    #[test]
+    fn a_third_column_opening_is_caught() {
+        let rows = crate::shard_level::zk::zk_random_rows_for_dim(EF_DIM);
+        assert_eq!(column_evaluation_violations(2, rows), Vec::<String>::new());
+        let v = column_evaluation_violations(3, rows);
+        assert_eq!(v.len(), 1, "{v:?}");
+        let lsh = DEFAULT_LOG_STACKING_HEIGHT as usize;
+        let config = zk_compact_whir_config(lsh);
+        let layout = ZkCellLayout::for_shard(EF_DIM, 20, 1);
+        let b = ZkBudget::for_schedule(&config, lsh, &layout, 3, 6);
+        assert!(b.clone().with_column_evaluations(2).holds());
+        let bad = b.with_column_evaluations(3);
+        assert!(!bad.holds());
+        assert!(bad.violations().iter().any(|l| l.contains("column coordinates")));
     }
 }

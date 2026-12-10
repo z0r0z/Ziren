@@ -267,7 +267,7 @@ where
     let chip_heights = build_chip_heights::<SC, A>(chips, &shared_trace_mles);
     let opened_values =
         build_opened_values::<SC, A>(chips, trace_at_z, &chip_heights, max_log_row_count);
-    assemble_jagged_shard_proof_with_global::<SC>(
+    let shard = assemble_jagged_shard_proof_with_global::<SC>(
         public_values,
         alloc::vec::Vec::new(),
         main_commitment,
@@ -276,5 +276,76 @@ where
         opened_values,
         chip_heights,
         evaluation_proof,
-    )
+    );
+    // The prover refuses to return a shard that breaks a hiding budget (the budget is a hiding
+    // property, so only the prover can enforce it; the verifier does not check it).
+    assert_hiding_budget::<SC>(&shard, &layout);
+    shard
+}
+
+/// The most evaluation points at which one main column is opened in the shard,
+/// COUNTED from the proof object: the LogUp-GKR evaluation, the zerocheck
+/// `local` opening and a `next` opening.  The margin-0 budget allows two.
+pub fn counted_column_evaluations<EF>(
+    opened: &crate::ShardOpenedValues<EF>,
+    logup: &super::types::LogUpEvaluations<EF>,
+) -> usize {
+    let zerocheck = opened
+        .chips
+        .iter()
+        .map(|o| usize::from(!o.main.local.is_empty()) + usize::from(!o.main.next.is_empty()))
+        .max()
+        .unwrap_or(0);
+    let gkr = logup
+        .chip_openings
+        .values()
+        .any(|o| o.main_trace_evaluations_full.as_deref().is_some_and(|v| !v.is_empty()));
+    zerocheck + usize::from(gkr)
+}
+
+/// Every hiding budget ([`crate::zk_budget::ZkBudget`]) of the shard the prover just built, at
+/// the schedule, stripes and mask layout it used, with the column evaluations counted from the
+/// proof object: empty when the shard hides.  Err when the opening does not decode.
+pub fn hiding_violations<SC>(
+    proof: &JaggedShardProof<Val<SC>, Challenge<SC>>,
+    layout: &ZkCellLayout,
+) -> Result<alloc::vec::Vec<alloc::string::String>, alloc::string::String>
+where
+    SC: StarkGenericConfig + crate::WhirRing,
+{
+    let super::shard_proof::EvaluationProof::Bytes(bytes) = &proof.evaluation_proof else {
+        return Err("the zk opening is not bytes".into());
+    };
+    let bundle = crate::jagged_pcs::jagged::JaggedPcsProofGeneric::<
+        <SC as crate::WhirRing>::WhirMmcs,
+    >::from_bytes_for_verification(bytes)
+    .ok_or_else(|| alloc::string::String::from("the opening the prover wrote does not decode"))?;
+    let lsh = bundle.commit.log_stacking_height as usize;
+    let mut stripes = 0usize;
+    let mut main_stripes = 0usize;
+    for (r, round) in bundle.packing.round_counts.iter().enumerate() {
+        let real: usize = round.iter().fold(0usize, |a, (h, w)| a.saturating_add(h.saturating_mul(*w)));
+        let pad: usize = bundle.packing.padding_heights.get(r).map_or(0, |p| p.iter().sum());
+        let n = real.saturating_add(pad) >> lsh;
+        stripes += n;
+        main_stripes = n;
+    }
+    let config = <SC as crate::WhirRing>::whir_config(lsh);
+    let evals =
+        counted_column_evaluations(&proof.opened_values, &proof.logup_gkr_proof.logup_evaluations);
+    Ok(crate::zk_budget::ZkBudget::for_schedule(&config, lsh, layout, main_stripes, stripes)
+        .with_column_evaluations(evals)
+        .violations())
+}
+
+/// Panics (the prover refuses to return the shard) on any budget violation.
+pub fn assert_hiding_budget<SC>(proof: &JaggedShardProof<Val<SC>, Challenge<SC>>, layout: &ZkCellLayout)
+where
+    SC: StarkGenericConfig + crate::WhirRing,
+{
+    match hiding_violations::<SC>(proof, layout) {
+        Ok(v) if v.is_empty() => {}
+        Ok(v) => panic!("zk prover: refusing to return a shard that breaks a hiding budget: {v:?}"),
+        Err(e) => panic!("zk prover: {e}"),
+    }
 }

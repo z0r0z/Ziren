@@ -167,6 +167,42 @@ fn zk_shard_round_trip() {
     );
 }
 
+/// The hiding budget is enforced by the PROVER (the verifier does not check it): an honest
+/// 7-chip shard proves and verifies, its counted column evaluations are two, and the prover's
+/// budget check refuses a shard with a third evaluation.
+#[test]
+fn zk_shard_counts_column_evaluations() {
+    use zkm_pcs::shard_level::zk_prover::{
+        assert_hiding_budget, counted_column_evaluations, hiding_violations,
+    };
+    let prover = prover();
+    let program = hinted_program(10);
+    // the prover itself asserts the budget on what it wrote before returning
+    let (vk, proof) = prove(&prover, &program, [3, 9]);
+    verify(&prover, &vk, &proof).expect("an honest shard verifies");
+    let machine = prover.machine();
+    let chips: Vec<_> = machine.chips().iter().collect();
+    let layout = zkm_pcs::zk_mask::ZkCellLayout::for_shard(
+        5,
+        machine.max_log_row_count(),
+        zkm_pcs::shard_level::zk::num_interaction_variables(&chips),
+    );
+    let honest = &proof.shard_proofs[0].jagged_shard_proof;
+    let n = counted_column_evaluations(&honest.opened_values, &honest.logup_gkr_proof.logup_evaluations);
+    assert_eq!(n, 2, "an honest column is opened at two points");
+    assert_eq!(hiding_violations::<SC>(honest, &layout).unwrap(), Vec::<String>::new());
+    // a third opening (a `next` row): counted, reported, and the prover's assertion panics
+    let mut bad = honest.clone();
+    {
+        let c = bad.opened_values.chips.iter_mut().find(|c| !c.main.local.is_empty()).unwrap();
+        c.main.next = c.main.local.clone();
+    }
+    let v = hiding_violations::<SC>(&bad, &layout).unwrap();
+    assert!(v.iter().any(|l| l.contains("column coordinates")), "{v:?}");
+    let refused = std::panic::catch_unwind(|| assert_hiding_budget::<SC>(&bad, &layout));
+    assert!(refused.is_err(), "the prover refuses a shard with a third column evaluation");
+}
+
 /// Every new proof field and every check is bound: a mutation of the
 /// zerocheck's skip message, a multilinear round, the claimed sum, the final
 /// evaluation, an opening at either point, a GKR output fraction, a GKR round
