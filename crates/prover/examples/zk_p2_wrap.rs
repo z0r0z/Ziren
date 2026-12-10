@@ -4,6 +4,7 @@
 //!
 //!   cargo run --release -p zkm-prover --features zk --example zk_p2_wrap -- \
 //!       <proof.bin> <program.elf> <public_values.bin> <out dir>
+//!   zk_p2_wrap --build-info   (prints `zk-test-hooks off`; the build fails with that feature on)
 //!
 //! The proof is decoded again with the strict decoder and verified with
 //! `verify_zk_p2_for_digest` against the committed-value digest; a trailing
@@ -21,6 +22,9 @@ use zkm_prover::shrink::zk_p2::{
 };
 use zkm_prover::{components::DefaultProverComponents, CompressedSC, ZKMProver};
 
+#[cfg(feature = "zk-test-hooks")]
+compile_error!("zk_p2_wrap is a production prover: build it without zk-test-hooks");
+
 fn peak() -> String {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -30,6 +34,10 @@ fn peak() -> String {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        println!("zk-test-hooks off");
+        return Ok(());
+    }
     zkm_core_machine::utils::setup_logger();
     let a: Vec<String> = std::env::args().skip(1).collect();
     anyhow::ensure!(a.len() == 4, "zk_p2_wrap <proof.bin> <program.elf> <public_values.bin> <out dir>");

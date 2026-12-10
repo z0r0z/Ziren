@@ -11,7 +11,10 @@ cannot be verified that way, because the machine has no Keccak chip.
 - `crates/pcs/src/zk_p2.rs`: the new ring.
   - `ZkPoseidon2` is the production ring. It holds the same `Pcs` type as `KoalaBearPoseidon2`.
     - `WhirMmcs = JaggedMmcs`: the inner ring's Poseidon2-KoalaBear Merkle tree, with
-      `PaddingFreeSponge<Poseidon2<16>, 16, 8, 8>` leaves and `TruncatedPermutation<_, 2, 8, 16>` nodes.
+      `PaddingFreeSponge<Poseidon2<16>, 16, 8, 8>` leaves and `FeedForwardCompress<_, 2, 8, 16>` nodes
+      (`C(L, R) = prefix_8(P(x) + x)`, `x = L || R`; see `kb31_poseidon2.rs`). The measurements below
+      were taken at an earlier commit and schedule: sizes, heights, query counts and the key id there
+      do not describe the final release.
     - `WHIR_PROFILE = ZkPoseidon2`, a new profile whose schedule is `zk_compact_whir_config`.
     - The preprocessed commitment in the key is the raw root, as on the Keccak zk ring, so
       `vk_commit_is_preceding_root` returns `Some(==)`.
